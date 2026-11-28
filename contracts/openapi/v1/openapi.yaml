@@ -82,6 +82,38 @@ paths:
                 $ref: '#/components/schemas/Capabilities'
         default:
           $ref: '#/components/responses/Error'
+  /agent/execute:
+    post:
+      operationId: executeLocalAgent
+      summary: Execute one bounded local coding-agent request
+      description: >
+        Experimental synchronous local execution endpoint. It uses only the configured
+        workspace and read-only file/list tools. This operation is not a durable session,
+        approval-resume, or streaming API.
+      tags: [Sessions]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentExecuteRequest'
+      responses:
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '200':
+          description: Agent execution result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentExecuteResponse'
+        '502':
+          $ref: '#/components/responses/Error'
+        '504':
+          $ref: '#/components/responses/Error'
+        default:
+          $ref: '#/components/responses/Error'
   /models:
     get:
       operationId: listModels
@@ -1020,6 +1052,29 @@ components:
               media_type: { type: string }
         mode: { type: string, enum: [build, plan, review] }
         client_message_id: { type: string }
+    AgentExecuteRequest:
+      type: object
+      required: [prompt]
+      additionalProperties: false
+      properties:
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 20000
+          description: User prompt to execute against the configured local workspace.
+    AgentExecuteResponse:
+      type: object
+      required: [status, final_text, executed_tools, pending_approvals]
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum: [succeeded, failed, cancelled, waiting_approval]
+        final_text: { type: string }
+        executed_tools: { type: integer, minimum: 0 }
+        pending_approvals:
+          type: array
+          items: { type: string }
     RunReceipt:
       type: object
       required: [run_id, session_id, status, accepted_at]
