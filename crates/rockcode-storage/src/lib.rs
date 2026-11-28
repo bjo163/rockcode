@@ -2114,62 +2114,88 @@ mod tests {
     }
 
     #[test]
-    fn startup_recovery_preserves_resumable_checkpoints_and_fails_uncheckpointed_runs() {
+    fn startup_recovery_preserves_ready_checkpoints_but_never_replays_claimed_runs() {
         let store = store();
-        let resumable_session = store
-            .create_session("wsp_0123456789abcdef", "Resumable", None)
+        let ready_session = store
+            .create_session("wsp_0123456789abcdef", "Ready checkpoint", None)
             .unwrap();
-        let resumable_run = store.create_run(&resumable_session.session_id).unwrap();
+        let ready_run = store.create_run(&ready_session.session_id).unwrap();
+        let request = serde_json::json!({
+            "title": "Review action",
+            "exact_action": "Apply approved action",
+            "target": "workspace",
+            "risk": "medium",
+            "capability": "workspace.write",
+            "policy_revision": "local-v1",
+            "executor": {
+                "executor_id": "exe_local_rockcode_agentd01",
+                "kind": "local",
+                "display_name": "Local workspace"
+            }
+        });
         store
             .persist_waiting_state(
-                &resumable_run.run_id,
+                &ready_run.run_id,
                 &serde_json::json!({"turns_used":1,"messages":[]}),
                 vec![NewApproval {
-                    tool_call_id: "call_resume_1234567890".to_string(),
-                    request: serde_json::json!({
-                        "title": "Review action",
-                        "exact_action": "Apply approved action",
-                        "target": "workspace",
-                        "risk": "medium",
-                        "capability": "workspace.write",
-                        "policy_revision": "local-v1",
-                        "executor": {
-                            "executor_id": "exe_local_rockcode_agentd01",
-                            "kind": "local",
-                            "display_name": "Local workspace"
-                        }
-                    }),
+                    tool_call_id: "call_ready_1234567890".to_string(),
+                    request: request.clone(),
                     expires_at: None,
                 }],
             )
             .unwrap();
         store
             .decide_approval(
-                &store.list_approvals_for_run(&resumable_run.run_id).unwrap()[0].approval_id,
+                &store.list_approvals_for_run(&ready_run.run_id).unwrap()[0].approval_id,
                 ApprovalDecision::ApproveOnce,
                 "local-user",
                 None,
             )
             .unwrap();
 
+        let claimed_session = store
+            .create_session("wsp_0123456789abcdef", "Claimed checkpoint", None)
+            .unwrap();
+        let claimed_run = store.create_run(&claimed_session.session_id).unwrap();
+        store
+            .persist_waiting_state(
+                &claimed_run.run_id,
+                &serde_json::json!({"turns_used":1,"messages":[]}),
+                vec![NewApproval {
+                    tool_call_id: "call_claimed_1234567890".to_string(),
+                    request,
+                    expires_at: None,
+                }],
+            )
+            .unwrap();
+        let first_claim = store.claim_run_checkpoint(&claimed_run.run_id).unwrap();
+        assert_eq!(first_claim["turns_used"], 1);
+        assert!(matches!(
+            store.claim_run_checkpoint(&claimed_run.run_id),
+            Err(StorageError::Conflict)
+        ));
+
         let interrupted_session = store
-            .create_session("wsp_0123456789abcdef", "Interrupted", None)
+            .create_session("wsp_0123456789abcdef", "No checkpoint", None)
             .unwrap();
         let interrupted_run = store.create_run(&interrupted_session.session_id).unwrap();
 
-        assert_eq!(store.recover_interrupted_runs().unwrap(), 2);
+        assert_eq!(store.recover_interrupted_runs().unwrap(), 3);
+        assert_eq!(store.get_run(&ready_run.run_id).unwrap().status, "waiting_approval");
         assert_eq!(
-            store.get_run(&resumable_run.run_id).unwrap().status,
+            store.get_session(&ready_session.session_id).unwrap().status,
             "waiting_approval"
         );
+        assert!(store.load_run_checkpoint(&ready_run.run_id).is_ok());
+        assert_eq!(store.get_run(&claimed_run.run_id).unwrap().status, "failed");
         assert_eq!(
-            store
-                .get_session(&resumable_session.session_id)
-                .unwrap()
-                .status,
-            "waiting_approval"
+            store.get_session(&claimed_session.session_id).unwrap().status,
+            "failed"
         );
-        assert!(store.load_run_checkpoint(&resumable_run.run_id).is_ok());
+        assert!(matches!(
+            store.load_run_checkpoint(&claimed_run.run_id),
+            Err(StorageError::NotFound)
+        ));
         assert_eq!(
             store.get_run(&interrupted_run.run_id).unwrap().status,
             "failed"
