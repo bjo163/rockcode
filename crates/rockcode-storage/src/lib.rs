@@ -196,8 +196,7 @@ impl SessionStore {
         let session_id = new_id("ses");
         let now = timestamp();
         let mut connection = self.connection()?;
-        let transaction =
-            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         transaction.execute(
             "INSERT INTO sessions (
@@ -247,8 +246,7 @@ impl SessionStore {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let (current_run_id, session_status) =
-            session_state.ok_or(StorageError::NotFound)?;
+        let (current_run_id, session_status) = session_state.ok_or(StorageError::NotFound)?;
         if current_run_id.is_some() || session_status == "archived" {
             return Err(StorageError::Conflict);
         }
@@ -398,7 +396,9 @@ impl SessionStore {
                 let expiry = chrono::DateTime::parse_from_rfc3339(value)
                     .map_err(|_| StorageError::InvalidInput("expires_at must be RFC3339"))?;
                 if expiry <= Utc::now() {
-                    return Err(StorageError::InvalidInput("expires_at must be in the future"));
+                    return Err(StorageError::InvalidInput(
+                        "expires_at must be in the future",
+                    ));
                 }
                 Ok(expiry
                     .with_timezone(&Utc)
@@ -433,25 +433,37 @@ impl SessionStore {
             return Err(StorageError::Conflict);
         }
 
-        let request_object = request
-            .as_object_mut()
-            .ok_or(StorageError::InvalidInput("approval request must be a JSON object"))?;
-        request_object.insert("approval_id".to_string(), Value::String(approval_id.clone()));
-        request_object.insert("session_id".to_string(), Value::String(session_id.to_string()));
+        let request_object = request.as_object_mut().ok_or(StorageError::InvalidInput(
+            "approval request must be a JSON object",
+        ))?;
+        request_object.insert(
+            "approval_id".to_string(),
+            Value::String(approval_id.clone()),
+        );
+        request_object.insert(
+            "session_id".to_string(),
+            Value::String(session_id.to_string()),
+        );
         request_object.insert("run_id".to_string(), Value::String(run_id.to_string()));
-        request_object.insert("tool_call_id".to_string(), Value::String(tool_call_id.to_string()));
+        request_object.insert(
+            "tool_call_id".to_string(),
+            Value::String(tool_call_id.to_string()),
+        );
         request_object.insert("workspace_id".to_string(), Value::String(workspace_id));
         request_object.insert("status".to_string(), Value::String("pending".to_string()));
-        request_object.insert("requested_at".to_string(), Value::String(requested_at.clone()));
+        request_object.insert(
+            "requested_at".to_string(),
+            Value::String(requested_at.clone()),
+        );
         request_object.insert(
             "expires_at".to_string(),
             normalized_expiry
                 .as_ref()
                 .map_or(Value::Null, |value| Value::String(value.clone())),
         );
-        request_object.entry("allowed_decisions".to_string()).or_insert_with(|| {
-            serde_json::json!(["approve_once", "deny"])
-        });
+        request_object
+            .entry("allowed_decisions".to_string())
+            .or_insert_with(|| serde_json::json!(["approve_once", "deny"]));
         let request_json = serde_json::to_string(&request)?;
 
         transaction.execute(
@@ -509,7 +521,9 @@ impl SessionStore {
         validate_non_empty(actor_id, 128, "actor_id")?;
         if let Some(text) = justification {
             if text.chars().count() > 2_000 {
-                return Err(StorageError::InvalidInput("justification exceeds 2000 characters"));
+                return Err(StorageError::InvalidInput(
+                    "justification exceeds 2000 characters",
+                ));
             }
         }
         let decided_at = timestamp();
@@ -525,9 +539,15 @@ impl SessionStore {
             .request
             .get("allowed_decisions")
             .and_then(Value::as_array)
-            .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(decision.as_str())));
+            .is_some_and(|values| {
+                values
+                    .iter()
+                    .any(|value| value.as_str() == Some(decision.as_str()))
+            });
         if !allowed {
-            return Err(StorageError::InvalidInput("decision is not allowed by the approval request"));
+            return Err(StorageError::InvalidInput(
+                "decision is not allowed by the approval request",
+            ));
         }
         if let Some(expires_at) = &current.expires_at {
             let expiry = chrono::DateTime::parse_from_rfc3339(expires_at)
@@ -766,10 +786,7 @@ fn append_session_event_tx(
     })
 }
 
-fn read_session(
-    connection: &Connection,
-    session_id: &str,
-) -> Result<SessionRecord, StorageError> {
+fn read_session(connection: &Connection, session_id: &str) -> Result<SessionRecord, StorageError> {
     connection
         .query_row(
             "SELECT session_id, workspace_id, title, status, owner_id, created_at,
@@ -849,13 +866,19 @@ fn approval_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRecord
     let run_id: String = row.get(2)?;
     let tool_call_id: String = row.get(3)?;
     let status: String = row.get(4)?;
-    let mut request = serde_json::from_str::<Value>(&request_json)
-        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let mut request =
+        serde_json::from_str::<Value>(&request_json).map_err(|_| rusqlite::Error::InvalidQuery)?;
     if let Some(object) = request.as_object_mut() {
-        object.insert("approval_id".to_string(), Value::String(approval_id.clone()));
+        object.insert(
+            "approval_id".to_string(),
+            Value::String(approval_id.clone()),
+        );
         object.insert("session_id".to_string(), Value::String(session_id.clone()));
         object.insert("run_id".to_string(), Value::String(run_id.clone()));
-        object.insert("tool_call_id".to_string(), Value::String(tool_call_id.clone()));
+        object.insert(
+            "tool_call_id".to_string(),
+            Value::String(tool_call_id.clone()),
+        );
         object.insert("status".to_string(), Value::String(status.clone()));
     }
 
@@ -895,37 +918,56 @@ fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
 fn validate_event(event: &NewEvent) -> Result<(), StorageError> {
     let event_type = &event.event_type;
     if !(3..=160).contains(&event_type.len())
-        || !event_type
-            .chars()
-            .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_' || character == '.')
+        || !event_type.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || character == '_'
+                || character == '.'
+        })
         || !event_type.contains('.')
     {
-        return Err(StorageError::InvalidInput("event_type must be a lowercase dotted event name"));
+        return Err(StorageError::InvalidInput(
+            "event_type must be a lowercase dotted event name",
+        ));
     }
     validate_non_empty(&event.correlation_id, 128, "correlation_id")?;
     if !event.payload.is_object() {
-        return Err(StorageError::InvalidInput("event payload must be a JSON object"));
+        return Err(StorageError::InvalidInput(
+            "event payload must be a JSON object",
+        ));
     }
     Ok(())
 }
 
 fn validate_object(value: &Value) -> Result<(), StorageError> {
     if !value.is_object() {
-        return Err(StorageError::InvalidInput("approval request must be a JSON object"));
+        return Err(StorageError::InvalidInput(
+            "approval request must be a JSON object",
+        ));
     }
     Ok(())
 }
 
 fn validate_approval_request(value: &Value) -> Result<(), StorageError> {
     validate_object(value)?;
-    let object = value
-        .as_object()
-        .ok_or(StorageError::InvalidInput("approval request must be an object"))?;
-    for field in ["title", "exact_action", "target", "risk", "capability", "policy_revision"] {
-        let field_value = object
-            .get(field)
-            .and_then(Value::as_str)
-            .ok_or(StorageError::InvalidInput("approval request is missing a required text field"))?;
+    let object = value.as_object().ok_or(StorageError::InvalidInput(
+        "approval request must be an object",
+    ))?;
+    for field in [
+        "title",
+        "exact_action",
+        "target",
+        "risk",
+        "capability",
+        "policy_revision",
+    ] {
+        let field_value =
+            object
+                .get(field)
+                .and_then(Value::as_str)
+                .ok_or(StorageError::InvalidInput(
+                    "approval request is missing a required text field",
+                ))?;
         let maximum = match field {
             "title" => 200,
             "exact_action" => 12_000,
@@ -948,17 +990,20 @@ fn validate_approval_request(value: &Value) -> Result<(), StorageError> {
         .and_then(Value::as_object)
         .ok_or(StorageError::InvalidInput("approval executor is required"))?;
     for field in ["executor_id", "kind", "display_name"] {
-        let value = executor
-            .get(field)
-            .and_then(Value::as_str)
-            .ok_or(StorageError::InvalidInput("approval executor is incomplete"))?;
+        let value =
+            executor
+                .get(field)
+                .and_then(Value::as_str)
+                .ok_or(StorageError::InvalidInput(
+                    "approval executor is incomplete",
+                ))?;
         validate_non_empty(value, 160, "approval executor field")?;
     }
     let allowed = object.get("allowed_decisions");
     if let Some(allowed) = allowed {
-        let decisions = allowed
-            .as_array()
-            .ok_or(StorageError::InvalidInput("allowed_decisions must be an array"))?;
+        let decisions = allowed.as_array().ok_or(StorageError::InvalidInput(
+            "allowed_decisions must be an array",
+        ))?;
         if decisions.is_empty()
             || decisions.iter().any(|decision| {
                 !matches!(
@@ -967,13 +1012,19 @@ fn validate_approval_request(value: &Value) -> Result<(), StorageError> {
                 )
             })
         {
-            return Err(StorageError::InvalidInput("allowed_decisions contains an invalid choice"));
+            return Err(StorageError::InvalidInput(
+                "allowed_decisions contains an invalid choice",
+            ));
         }
     }
     Ok(())
 }
 
-fn validate_non_empty(value: &str, max_length: usize, field: &'static str) -> Result<(), StorageError> {
+fn validate_non_empty(
+    value: &str,
+    max_length: usize,
+    field: &'static str,
+) -> Result<(), StorageError> {
     if value.trim().is_empty() || value.chars().count() > max_length {
         return Err(StorageError::InvalidInput(field));
     }
@@ -1039,7 +1090,13 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].seq, 3);
         assert_eq!(events[1].seq, 4);
-        assert!(store.replay_events(&session.session_id, 0, 0).unwrap().len() <= 1);
+        assert!(
+            store
+                .replay_events(&session.session_id, 0, 0)
+                .unwrap()
+                .len()
+                <= 1
+        );
     }
 
     #[test]
@@ -1051,7 +1108,14 @@ mod tests {
         let run = store.create_run(&session.session_id).unwrap();
 
         assert_eq!(run.status, "running");
-        assert_eq!(store.get_session(&session.session_id).unwrap().current_run_id.as_deref(), Some(run.run_id.as_str()));
+        assert_eq!(
+            store
+                .get_session(&session.session_id)
+                .unwrap()
+                .current_run_id
+                .as_deref(),
+            Some(run.run_id.as_str())
+        );
 
         let finished = store.finish_run(&run.run_id, "completed").unwrap();
         assert_eq!(finished.status, "completed");
@@ -1060,7 +1124,10 @@ mod tests {
         assert_eq!(updated.current_run_id, None);
 
         let events = store.replay_events(&session.session_id, 0, 10).unwrap();
-        assert_eq!(events.iter().map(|event| event.seq).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(
+            events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
     }
 
     #[test]
@@ -1093,8 +1160,17 @@ mod tests {
             .unwrap();
 
         assert_eq!(approval.status, "pending");
-        assert_eq!(store.list_pending_approvals(&session.session_id).unwrap().len(), 1);
-        assert_eq!(store.get_session(&session.session_id).unwrap().status, "waiting_approval");
+        assert_eq!(
+            store
+                .list_pending_approvals(&session.session_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store.get_session(&session.session_id).unwrap().status,
+            "waiting_approval"
+        );
 
         let decided = store
             .decide_approval(
@@ -1106,8 +1182,17 @@ mod tests {
             .unwrap();
         assert_eq!(decided.status, "approved");
         assert_eq!(decided.decision, Some(ApprovalDecision::ApproveOnce));
-        assert_eq!(store.list_pending_approvals(&session.session_id).unwrap().len(), 0);
-        assert_eq!(store.get_session(&session.session_id).unwrap().status, "running");
+        assert_eq!(
+            store
+                .list_pending_approvals(&session.session_id)
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            store.get_session(&session.session_id).unwrap().status,
+            "running"
+        );
 
         let repeated = store.decide_approval(
             &approval.approval_id,
@@ -1206,9 +1291,15 @@ mod tests {
         }
 
         assert_eq!(store.expire_pending_approvals().unwrap(), 1);
-        assert_eq!(store.get_approval(&approval.approval_id).unwrap().status, "expired");
+        assert_eq!(
+            store.get_approval(&approval.approval_id).unwrap().status,
+            "expired"
+        );
         assert_eq!(store.get_run(&run.run_id).unwrap().status, "failed");
-        assert_eq!(store.get_session(&session.session_id).unwrap().status, "failed");
+        assert_eq!(
+            store.get_session(&session.session_id).unwrap().status,
+            "failed"
+        );
     }
 
     #[test]
