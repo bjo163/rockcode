@@ -373,27 +373,35 @@ impl SessionStore {
         session_id: &str,
         run_id: &str,
         tool_call_id: &str,
-        request: Value,
+        mut request: Value,
         expires_at: Option<&str>,
     ) -> Result<ApprovalRecord, StorageError> {
         validate_non_empty(tool_call_id, 128, "tool_call_id")?;
-        validate_object(&request)?;
+        if let Some(expires_at) = expires_at {
+            let expiry = chrono::DateTime::parse_from_rfc3339(expires_at)
+                .map_err(|_| StorageError::InvalidInput("expires_at must be RFC3339"))?;
+            if expiry <= Utc::now() {
+                return Err(StorageError::InvalidInput("expires_at must be in the future"));
+            }
+        }
+        validate_approval_request(&request)?;
         let approval_id = new_id("apr");
         let requested_at = timestamp();
-        let request_json = serde_json::to_string(&request)?;
         let mut connection = self.connection()?;
         let transaction =
             connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let run_matches: bool = transaction
+        let workspace_id: Option<String> = transaction
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id = ?1 AND session_id = ?2 AND status IN ('running', 'waiting_approval'))",
-                params![run_id, session_id],
+                "SELECT s.workspace_id FROM sessions s
+                 INNER JOIN runs r ON r.session_id = s.session_id
+                 WHERE s.session_id = ?1 AND r.run_id = ?2
+                   AND r.status IN ('running', 'waiting_approval')",
+                params![session_id, run_id],
                 |row| row.get(0),
-            )?;
-        if !run_matches {
-            return Err(StorageError::Conflict);
-        }
+            )
+            .optional()?;
+        let workspace_id = workspace_id.ok_or(StorageError::Conflict)?;
 
         let existing: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM approvals WHERE run_id = ?1 AND tool_call_id = ?2)",
@@ -403,6 +411,25 @@ impl SessionStore {
         if existing {
             return Err(StorageError::Conflict);
         }
+
+        let request_object = request
+            .as_object_mut()
+            .ok_or(StorageError::InvalidInput("approval request must be a JSON object"))?;
+        request_object.insert("approval_id".to_string(), Value::String(approval_id.clone()));
+        request_object.insert("session_id".to_string(), Value::String(session_id.to_string()));
+        request_object.insert("run_id".to_string(), Value::String(run_id.to_string()));
+        request_object.insert("tool_call_id".to_string(), Value::String(tool_call_id.to_string()));
+        request_object.insert("workspace_id".to_string(), Value::String(workspace_id));
+        request_object.insert("status".to_string(), Value::String("pending".to_string()));
+        request_object.insert("requested_at".to_string(), Value::String(requested_at.clone()));
+        request_object.insert(
+            "expires_at".to_string(),
+            expires_at.map_or(Value::Null, |value| Value::String(value.to_string())),
+        );
+        request_object.entry("allowed_decisions".to_string()).or_insert_with(|| {
+            serde_json::json!(["approve_once", "deny"])
+        });
+        let request_json = serde_json::to_string(&request)?;
 
         transaction.execute(
             "INSERT INTO approvals (
@@ -470,6 +497,13 @@ impl SessionStore {
         let current = read_approval(&transaction, approval_id)?;
         if current.status != "pending" {
             return Err(StorageError::Conflict);
+        }
+        if let Some(expires_at) = &current.expires_at {
+            let expiry = chrono::DateTime::parse_from_rfc3339(expires_at)
+                .map_err(|_| StorageError::InvalidInput("stored expires_at is invalid"))?;
+            if expiry <= Utc::now() {
+                return Err(StorageError::Conflict);
+            }
         }
 
         let status = if decision.is_approval() {
@@ -694,15 +728,27 @@ fn approval_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRecord
             _ => Err(rusqlite::Error::InvalidQuery),
         })
         .transpose()?;
-    let request = serde_json::from_str(&request_json)
+    let approval_id: String = row.get(0)?;
+    let session_id: String = row.get(1)?;
+    let run_id: String = row.get(2)?;
+    let tool_call_id: String = row.get(3)?;
+    let status: String = row.get(4)?;
+    let mut request = serde_json::from_str::<Value>(&request_json)
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if let Some(object) = request.as_object_mut() {
+        object.insert("approval_id".to_string(), Value::String(approval_id.clone()));
+        object.insert("session_id".to_string(), Value::String(session_id.clone()));
+        object.insert("run_id".to_string(), Value::String(run_id.clone()));
+        object.insert("tool_call_id".to_string(), Value::String(tool_call_id.clone()));
+        object.insert("status".to_string(), Value::String(status.clone()));
+    }
 
     Ok(ApprovalRecord {
-        approval_id: row.get(0)?,
-        session_id: row.get(1)?,
-        run_id: row.get(2)?,
-        tool_call_id: row.get(3)?,
-        status: row.get(4)?,
+        approval_id,
+        session_id,
+        run_id,
+        tool_call_id,
+        status,
         request,
         decision,
         actor_id: row.get(7)?,
@@ -750,6 +796,48 @@ fn validate_event(event: &NewEvent) -> Result<(), StorageError> {
 fn validate_object(value: &Value) -> Result<(), StorageError> {
     if !value.is_object() {
         return Err(StorageError::InvalidInput("approval request must be a JSON object"));
+    }
+    Ok(())
+}
+
+fn validate_approval_request(value: &Value) -> Result<(), StorageError> {
+    validate_object(value)?;
+    let object = value
+        .as_object()
+        .ok_or(StorageError::InvalidInput("approval request must be an object"))?;
+    for field in ["title", "exact_action", "target", "risk", "capability", "policy_revision"] {
+        let field_value = object
+            .get(field)
+            .and_then(Value::as_str)
+            .ok_or(StorageError::InvalidInput("approval request is missing a required text field"))?;
+        validate_non_empty(field_value, 12_000, "approval request field")?;
+    }
+    let executor = object
+        .get("executor")
+        .and_then(Value::as_object)
+        .ok_or(StorageError::InvalidInput("approval executor is required"))?;
+    for field in ["executor_id", "kind", "display_name"] {
+        let value = executor
+            .get(field)
+            .and_then(Value::as_str)
+            .ok_or(StorageError::InvalidInput("approval executor is incomplete"))?;
+        validate_non_empty(value, 160, "approval executor field")?;
+    }
+    let allowed = object.get("allowed_decisions");
+    if let Some(allowed) = allowed {
+        let decisions = allowed
+            .as_array()
+            .ok_or(StorageError::InvalidInput("allowed_decisions must be an array"))?;
+        if decisions.is_empty()
+            || decisions.iter().any(|decision| {
+                !matches!(
+                    decision.as_str(),
+                    Some("approve_once" | "approve_for_session" | "deny")
+                )
+            })
+        {
+            return Err(StorageError::InvalidInput("allowed_decisions contains an invalid choice"));
+        }
     }
     Ok(())
 }
@@ -857,11 +945,17 @@ mod tests {
                 &run.run_id,
                 "tcl_0123456789abcdef",
                 serde_json::json!({
-                    "approval_id": "placeholder-is-not-persisted-as-authority",
                     "title": "Apply workspace patch",
                     "exact_action": "Write one file",
                     "target": "src/lib.rs",
-                    "risk": "medium"
+                    "risk": "medium",
+                    "capability": "workspace.write",
+                    "policy_revision": "local-read-write-v1",
+                    "executor": {
+                        "executor_id": "exe_0123456789abcdef",
+                        "kind": "local",
+                        "display_name": "Local workspace"
+                    }
                 }),
                 None,
             )
