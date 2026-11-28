@@ -1,7 +1,7 @@
 use std::{
     env,
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -954,7 +954,7 @@ fn open_session_store() -> Result<SessionStore, Box<dyn std::error::Error>> {
     let parent = database_path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(parent)?;
     #[cfg(unix)]
     if private_parent {
