@@ -4,7 +4,7 @@
 
 RockCode is being designed as one reusable agent engine powering Windows Desktop, Web, CLI, and local/remote execution. It combines multi-agent orchestration, extensible tools and plugins, coding workflows, workspace isolation, and remote workers behind shared contracts.
 
-> **Project status:** M1.2–M1.5 server bootstrap, provider gateway, schema-validated tool calling, policy runtime and safe read-only workspace tools are merged to main. M1.6 adds an authenticated synchronous local agent endpoint that wires provider, runtime, read-only workspace tools and policy, currently under CI review. Durable sessions, approval persistence/resumption, workspace writes, terminal execution, sandbox integration and Desktop/Web applications remain unimplemented. Specifications describe proposed capabilities, not shipped features.
+> **Project status:** M1.1–M1.6 backend foundations are merged to main, including provider/runtime integration and bounded read-only workspace execution through authenticated local agentd. M1.7 adds the transactional SQLite session, event replay and approval persistence adapter, currently under CI review. Agent resume after restart, workspace writes, terminal execution, OS sandbox enforcement and Desktop/Web applications remain unimplemented. Specifications describe proposed capabilities, not shipped features.
 
 ## Product surfaces
 
@@ -116,8 +116,9 @@ Upstream features, release status, licensing, and security posture must be reval
 - [x] Structured tool-call contracts and OpenAI-compatible request/response mapping merged to main
 - [x] Bounded runtime orchestration with JSON Schema validation and approval-safe tool batches merged to main
 - [x] Safe read-only workspace file/list tools merged to main (PR #5)
-- [x] Authenticated `agentd` endpoint wired to provider, runtime, read-only tools and explicit policy (CI review pending)
-- [ ] Durable session event persistence and approval resumption
+- [x] Authenticated `agentd` endpoint wired to provider, runtime, read-only tools and explicit policy merged to main
+- [x] Transactional SQLite session/run/event/approval persistence adapter added (CI review pending)
+- [ ] Restore/resume paused runtime execution from persisted approval decisions
 - [ ] Workspace write/patch tools and terminal execution behind approval and OS sandbox
 - [ ] SQLite sessions, event replay and storage
 - [ ] Windows sandbox and isolated execution workers
