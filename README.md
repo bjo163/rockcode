@@ -4,7 +4,7 @@
 
 RockCode is being designed as one reusable agent engine powering Windows Desktop, Web, CLI, and local/remote execution. It combines multi-agent orchestration, extensible tools and plugins, coding workflows, workspace isolation, and remote workers behind shared contracts.
 
-> **Project status:** M1.2 server bootstrap and M1.3 provider-neutral completion contracts/OpenAI-compatible gateway are merged to main. M1.4 adds provider-neutral structured tool-call contracts, OpenAI-compatible tool mapping, bounded runtime orchestration and policy/approval boundaries, currently under CI review. Workspace tools, persistent sessions, execution workers, sandbox and Desktop/Web applications remain unimplemented. Specifications describe proposed capabilities, not shipped features.
+> **Project status:** M1.2–M1.5 server bootstrap, provider gateway, schema-validated tool calling, policy runtime and safe read-only workspace tools are merged to main. M1.6 adds an authenticated synchronous local agent endpoint that wires provider, runtime, read-only workspace tools and policy, currently under CI review. Durable sessions, approval persistence/resumption, workspace writes, terminal execution, sandbox integration and Desktop/Web applications remain unimplemented. Specifications describe proposed capabilities, not shipped features.
 
 ## Product surfaces
 
@@ -43,7 +43,31 @@ The current architecture baseline is maintained in [`docs/specs/`](docs/specs/):
 | [05 — UI Package Architecture](docs/specs/05-ui-package-architecture.md) | Moonframe dependency, RockCode UI packages, component inventory, workbench, editor/terminal adapters, and UI implementation gates. |
 | [M1.1 — Contract Validation Tooling](docs/specs/m0/M1.1-contract-validation.md) | Local and CI contract validation runner, pinned validators, positive/negative JSON fixtures, and GitHub Actions. |
 | [M0 Architecture & Contracts](docs/specs/m0/README.md) | System context, crate boundaries, REST/WS protocol, domain invariants, threat model, platform matrix, Moonframe consumption, machine schemas, and POC gates. |
+| [M1.5 — Safe Workspace Read Tools](docs/specs/m0/M1.5-safe-workspace-read-tools.md) | Read-only file/list tools, canonical path containment, symlink escape checks, sensitive-path filtering, and bounded output. |
 | [Specification Pack README](docs/specs/README.md) | Scope, governing decisions, status, and limitations of the documents. |
+
+## Local agent execution (experimental)
+
+Configure the provider and workspace, then start the local daemon:
+
+~~~powershell
+$env:ROCKCODE_API_TOKEN = '<at least 32 characters>'
+$env:ROCKCODE_PROVIDER_BASE_URL = 'https://api.openai.com/v1'
+$env:ROCKCODE_PROVIDER_API_KEY = '<provider key>'
+$env:ROCKCODE_MODEL_ID = '<model id>'
+$env:ROCKCODE_WORKSPACE_ROOT = 'C:\\path\\to\\repository'
+cargo run -p agentd
+~~~
+
+In another terminal, submit a request:
+
+~~~powershell
+$headers = @{ Authorization = "Bearer $env:ROCKCODE_API_TOKEN" }
+$body = @{ prompt = 'Summarize the architecture and identify the main entry points.' } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:43170/v1/agent/execute' -Headers $headers -ContentType 'application/json' -Body $body
+~~~
+
+This experimental vertical slice exposes only `workspace.read_file` and `workspace.list_files`. It is synchronous and bounded to eight model turns and five minutes. It is not yet a durable session API or streaming UI; writes, shell, Git mutations and remote bind remain disabled.
 
 ## Initial technology direction
 
@@ -89,11 +113,13 @@ Upstream features, release status, licensing, and security posture must be reval
 - [x] Authenticated loopback bootstrap and deterministic runtime lifecycle tests merged to main
 - [x] Provider-neutral completion request/response contracts merged to main
 - [x] OpenAI-compatible HTTP gateway adapter merged to main with env-based secrets, loopback-only HTTP and HTTPS for remote providers
-- [x] Structured tool-call contracts and OpenAI-compatible request/response mapping added (CI review pending)
-- [x] Bounded runtime orchestration with explicit allow/approval/deny decisions (CI review pending)
+- [x] Structured tool-call contracts and OpenAI-compatible request/response mapping merged to main
+- [x] Bounded runtime orchestration with JSON Schema validation and approval-safe tool batches merged to main
+- [x] Safe read-only workspace file/list tools merged to main (PR #5)
+- [x] Authenticated `agentd` endpoint wired to provider, runtime, read-only tools and explicit policy (CI review pending)
 - [ ] Durable session event persistence and approval resumption
-- [ ] Policy-gated workspace file read/write, diff and terminal tools
-- [ ] Persistent sessions, event replay and storage
+- [ ] Workspace write/patch tools and terminal execution behind approval and OS sandbox
+- [ ] SQLite sessions, event replay and storage
 - [ ] Windows sandbox and isolated execution workers
 - [ ] Desktop Tauri + React workbench and Web client
 
