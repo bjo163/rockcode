@@ -192,7 +192,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let local_address = listener.local_addr()?;
     tracing::info!(
         address = %local_address,
-        workspace_root = %state.tool_definitions.len(),
+        read_only_tools = state.tool_definitions.len(),
         "RockCode agent server started"
     );
 
