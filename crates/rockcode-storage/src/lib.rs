@@ -2192,7 +2192,10 @@ mod tests {
         assert!(store.load_run_checkpoint(&ready_run.run_id).is_ok());
         assert_eq!(store.get_run(&claimed_run.run_id).unwrap().status, "failed");
         assert_eq!(
-            store.get_session(&claimed_session.session_id).unwrap().status,
+            store
+                .get_session(&claimed_session.session_id)
+                .unwrap()
+                .status,
             "failed"
         );
         assert!(matches!(
