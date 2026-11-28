@@ -388,9 +388,7 @@ impl SessionStore {
         expires_at: Option<&str>,
     ) -> Result<ApprovalRecord, StorageError> {
         validate_non_empty(tool_call_id, 128, "tool_call_id")?;
-        let normalized_expiry = expires_at
-            .map(normalize_expiry)
-            .transpose()?;
+        let normalized_expiry = expires_at.map(normalize_expiry).transpose()?;
         validate_approval_request(&request)?;
         let approval_id = new_id("apr");
         let requested_at = timestamp();
