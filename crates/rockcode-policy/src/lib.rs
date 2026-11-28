@@ -57,10 +57,7 @@ mod tests {
             ToolDecision::Deny
         );
         assert_eq!(
-            policy
-                .authorize(&call("workspace.execute"))
-                .await
-                .unwrap(),
+            policy.authorize(&call("workspace.execute")).await.unwrap(),
             ToolDecision::Deny
         );
     }
