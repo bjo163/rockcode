@@ -1,4 +1,4 @@
-use chrono::{SecondsFormat, Utc};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -390,16 +390,7 @@ impl SessionStore {
         validate_non_empty(tool_call_id, 128, "tool_call_id")?;
         let normalized_expiry = expires_at
             .map(|value| {
-                let expiry = chrono::DateTime::parse_from_rfc3339(value)
-                    .map_err(|_| StorageError::InvalidInput("expires_at must be RFC3339"))?;
-                if expiry <= Utc::now() {
-                    return Err(StorageError::InvalidInput(
-                        "expires_at must be in the future",
-                    ));
-                }
-                Ok(expiry
-                    .with_timezone(&Utc)
-                    .to_rfc3339_opts(SecondsFormat::Millis, true))
+                normalize_expiry(value)
             })
             .transpose()?;
         validate_approval_request(&request)?;
@@ -545,9 +536,9 @@ impl SessionStore {
             ));
         }
         if let Some(expires_at) = &current.expires_at {
-            let expiry = chrono::DateTime::parse_from_rfc3339(expires_at)
+            let expiry = OffsetDateTime::parse(expires_at, &Rfc3339)
                 .map_err(|_| StorageError::InvalidInput("stored expires_at is invalid"))?;
-            if expiry <= Utc::now() {
+            if expiry <= OffsetDateTime::now_utc() {
                 return Err(StorageError::Conflict);
             }
         }
@@ -1030,7 +1021,29 @@ fn new_id(prefix: &str) -> String {
 }
 
 fn timestamp() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    format_utc_timestamp(OffsetDateTime::now_utc())
+}
+
+fn normalize_expiry(value: &str) -> Result<String, StorageError> {
+    let expiry = OffsetDateTime::parse(value, &Rfc3339)
+        .map_err(|_| StorageError::InvalidInput("expires_at must be RFC3339"))?;
+    if expiry <= OffsetDateTime::now_utc() {
+        return Err(StorageError::InvalidInput("expires_at must be in the future"));
+    }
+    Ok(format_utc_timestamp(expiry.to_offset(UtcOffset::UTC)))
+}
+
+fn format_utc_timestamp(value: OffsetDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        value.year(),
+        u8::from(value.month()),
+        value.day(),
+        value.hour(),
+        value.minute(),
+        value.second(),
+        value.millisecond()
+    )
 }
 
 #[cfg(test)]
