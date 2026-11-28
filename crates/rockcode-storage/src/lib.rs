@@ -1,4 +1,3 @@
-use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,6 +7,7 @@ use std::{
     time::Duration,
 };
 use thiserror::Error;
+use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 const MAX_REPLAY_LIMIT: usize = 1_000;
@@ -389,9 +389,7 @@ impl SessionStore {
     ) -> Result<ApprovalRecord, StorageError> {
         validate_non_empty(tool_call_id, 128, "tool_call_id")?;
         let normalized_expiry = expires_at
-            .map(|value| {
-                normalize_expiry(value)
-            })
+            .map(normalize_expiry)
             .transpose()?;
         validate_approval_request(&request)?;
         let approval_id = new_id("apr");
@@ -1028,7 +1026,9 @@ fn normalize_expiry(value: &str) -> Result<String, StorageError> {
     let expiry = OffsetDateTime::parse(value, &Rfc3339)
         .map_err(|_| StorageError::InvalidInput("expires_at must be RFC3339"))?;
     if expiry <= OffsetDateTime::now_utc() {
-        return Err(StorageError::InvalidInput("expires_at must be in the future"));
+        return Err(StorageError::InvalidInput(
+            "expires_at must be in the future",
+        ));
     }
     Ok(format_utc_timestamp(expiry.to_offset(UtcOffset::UTC)))
 }
