@@ -1,1 +1,909 @@
-pub fn placeholder() {}
+use chrono::{SecondsFormat, Utc};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    path::Path,
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
+use thiserror::Error;
+use uuid::Uuid;
+
+const MAX_REPLAY_LIMIT: usize = 1_000;
+const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("storage database error: {0}")]
+    Database(#[from] rusqlite::Error),
+    #[error("stored JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("resource not found")]
+    NotFound,
+    #[error("resource state conflicts with the requested operation")]
+    Conflict,
+    #[error("invalid storage input: {0}")]
+    InvalidInput(&'static str),
+    #[error("storage mutex was poisoned")]
+    Poisoned,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionRecord {
+    pub session_id: String,
+    pub workspace_id: String,
+    pub title: String,
+    pub status: String,
+    pub owner_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub current_run_id: Option<String>,
+    pub version: i64,
+    pub last_event_seq: i64,
+    pub archived_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunRecord {
+    pub run_id: String,
+    pub session_id: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EventRecord {
+    pub event_id: String,
+    pub aggregate_type: String,
+    pub aggregate_id: String,
+    pub seq: i64,
+    pub schema_version: i64,
+    pub event_type: String,
+    pub occurred_at: String,
+    pub correlation_id: String,
+    pub causation_id: Option<String>,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ApprovalRecord {
+    pub approval_id: String,
+    pub session_id: String,
+    pub run_id: String,
+    pub tool_call_id: String,
+    pub status: String,
+    pub request: Value,
+    pub decision: Option<ApprovalDecision>,
+    pub actor_id: Option<String>,
+    pub justification: Option<String>,
+    pub requested_at: String,
+    pub decided_at: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    ApproveOnce,
+    ApproveForSession,
+    Deny,
+}
+
+impl ApprovalDecision {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ApproveOnce => "approve_once",
+            Self::ApproveForSession => "approve_for_session",
+            Self::Deny => "deny",
+        }
+    }
+
+    fn is_approval(self) -> bool {
+        matches!(self, Self::ApproveOnce | Self::ApproveForSession)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NewEvent {
+    pub event_type: String,
+    pub correlation_id: String,
+    pub causation_id: Option<String>,
+    pub payload: Value,
+}
+
+pub struct SessionStore {
+    connection: Mutex<Connection>,
+}
+
+impl SessionStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let mut connection = Connection::open(path)?;
+        Self::configure(&connection)?;
+        Self::migrate(&mut connection)?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
+    }
+
+    pub fn in_memory() -> Result<Self, StorageError> {
+        let mut connection = Connection::open_in_memory()?;
+        Self::configure(&connection)?;
+        Self::migrate(&mut connection)?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
+    }
+
+    fn configure(connection: &Connection) -> Result<(), StorageError> {
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
+        Ok(())
+    }
+
+    fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            );",
+        )?;
+
+        let current: i64 = connection.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )?;
+        if current < 1 {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(INITIAL_MIGRATION)?;
+            transaction.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                params![1_i64, "initial_session_event_approval_store", timestamp()],
+            )?;
+            transaction.commit()?;
+        }
+        Ok(())
+    }
+
+    fn connection(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+        self.connection.lock().map_err(|_| StorageError::Poisoned)
+    }
+
+    pub fn create_session(
+        &self,
+        workspace_id: &str,
+        title: &str,
+        owner_id: Option<&str>,
+    ) -> Result<SessionRecord, StorageError> {
+        validate_non_empty(workspace_id, 128, "workspace_id")?;
+        validate_non_empty(title, 240, "title")?;
+        if let Some(owner) = owner_id {
+            validate_non_empty(owner, 128, "owner_id")?;
+        }
+
+        let session_id = new_id("ses");
+        let now = timestamp();
+        let mut connection = self.connection()?;
+        let transaction =
+            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        transaction.execute(
+            "INSERT INTO sessions (
+                session_id, workspace_id, title, status, owner_id,
+                created_at, updated_at, current_run_id, version, last_event_seq
+            ) VALUES (?1, ?2, ?3, 'created', ?4, ?5, ?5, NULL, 1, 0)",
+            params![session_id, workspace_id, title, owner_id, now],
+        )?;
+
+        append_session_event_tx(
+            &transaction,
+            &session_id,
+            NewEvent {
+                event_type: "session.created".to_string(),
+                correlation_id: new_id("corr"),
+                causation_id: None,
+                payload: serde_json::json!({
+                    "session_id": session_id,
+                    "workspace_id": workspace_id,
+                    "title": title
+                }),
+            },
+        )?;
+
+        let session = read_session(&transaction, &session_id)?;
+        transaction.commit()?;
+        Ok(session)
+    }
+
+    pub fn get_session(&self, session_id: &str) -> Result<SessionRecord, StorageError> {
+        let connection = self.connection()?;
+        read_session(&connection, session_id)
+    }
+
+    pub fn create_run(&self, session_id: &str) -> Result<RunRecord, StorageError> {
+        validate_non_empty(session_id, 128, "session_id")?;
+        let run_id = new_id("run");
+        let now = timestamp();
+        let mut connection = self.connection()?;
+        let transaction =
+            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let session_state: Option<(Option<String>, String)> = transaction
+            .query_row(
+                "SELECT current_run_id, status FROM sessions WHERE session_id = ?1",
+                [session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (current_run_id, session_status) =
+            session_state.ok_or(StorageError::NotFound)?;
+        if current_run_id.is_some() || session_status == "archived" {
+            return Err(StorageError::Conflict);
+        }
+
+        transaction.execute(
+            "INSERT INTO runs (run_id, session_id, status, created_at, updated_at)
+             VALUES (?1, ?2, 'running', ?3, ?3)",
+            params![run_id, session_id, now],
+        )?;
+        transaction.execute(
+            "UPDATE sessions
+             SET current_run_id = ?2, status = 'running', version = version + 1, updated_at = ?3
+             WHERE session_id = ?1",
+            params![session_id, run_id, now],
+        )?;
+        append_session_event_tx(
+            &transaction,
+            session_id,
+            NewEvent {
+                event_type: "run.started".to_string(),
+                correlation_id: new_id("corr"),
+                causation_id: None,
+                payload: serde_json::json!({"run_id": run_id}),
+            },
+        )?;
+
+        let run = read_run(&transaction, &run_id)?;
+        transaction.commit()?;
+        Ok(run)
+    }
+
+    pub fn finish_run(
+        &self,
+        run_id: &str,
+        terminal_status: &str,
+    ) -> Result<RunRecord, StorageError> {
+        let session_status = match terminal_status {
+            "completed" => "completed",
+            "failed" => "failed",
+            "cancelled" => "cancelled",
+            _ => return Err(StorageError::InvalidInput("invalid terminal run status")),
+        };
+        let event_type = format!("run.{terminal_status}");
+        let now = timestamp();
+        let mut connection = self.connection()?;
+        let transaction =
+            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let session_id: Option<String> = transaction
+            .query_row(
+                "SELECT session_id FROM runs WHERE run_id = ?1 AND status NOT IN ('completed', 'failed', 'cancelled', 'lost')",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let session_id = session_id.ok_or(StorageError::Conflict)?;
+
+        transaction.execute(
+            "UPDATE runs SET status = ?2, updated_at = ?3, completed_at = ?3
+             WHERE run_id = ?1",
+            params![run_id, terminal_status, now],
+        )?;
+        transaction.execute(
+            "UPDATE sessions
+             SET current_run_id = NULL, status = ?2, version = version + 1, updated_at = ?3
+             WHERE session_id = ?1 AND current_run_id = ?4",
+            params![session_id, session_status, now, run_id],
+        )?;
+        append_session_event_tx(
+            &transaction,
+            &session_id,
+            NewEvent {
+                event_type,
+                correlation_id: new_id("corr"),
+                causation_id: None,
+                payload: serde_json::json!({"run_id": run_id, "status": terminal_status}),
+            },
+        )?;
+
+        let run = read_run(&transaction, run_id)?;
+        transaction.commit()?;
+        Ok(run)
+    }
+
+    pub fn append_event(
+        &self,
+        session_id: &str,
+        event: NewEvent,
+    ) -> Result<EventRecord, StorageError> {
+        validate_event(&event)?;
+        let mut connection = self.connection()?;
+        let transaction =
+            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = append_session_event_tx(&transaction, session_id, event)?;
+        transaction.commit()?;
+        Ok(record)
+    }
+
+    pub fn replay_events(
+        &self,
+        session_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<EventRecord>, StorageError> {
+        if after_seq < 0 {
+            return Err(StorageError::InvalidInput("after_seq must be non-negative"));
+        }
+        let limit = limit.clamp(1, MAX_REPLAY_LIMIT) as i64;
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT event_id, aggregate_type, aggregate_id, seq, schema_version,
+                    event_type, occurred_at, correlation_id, causation_id, payload_json
+             FROM session_events
+             WHERE aggregate_type = 'session' AND aggregate_id = ?1 AND seq > ?2
+             ORDER BY seq ASC LIMIT ?3",
+        )?;
+        let rows = statement.query_map(params![session_id, after_seq, limit], event_from_row)?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        Ok(events)
+    }
+
+    pub fn record_approval(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        tool_call_id: &str,
+        request: Value,
+        expires_at: Option<&str>,
+    ) -> Result<ApprovalRecord, StorageError> {
+        validate_non_empty(tool_call_id, 128, "tool_call_id")?;
+        validate_object(&request)?;
+        let approval_id = new_id("apr");
+        let requested_at = timestamp();
+        let request_json = serde_json::to_string(&request)?;
+        let mut connection = self.connection()?;
+        let transaction =
+            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let run_matches: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id = ?1 AND session_id = ?2 AND status IN ('running', 'waiting_approval'))",
+                params![run_id, session_id],
+                |row| row.get(0),
+            )?;
+        if !run_matches {
+            return Err(StorageError::Conflict);
+        }
+
+        let existing: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM approvals WHERE run_id = ?1 AND tool_call_id = ?2)",
+            params![run_id, tool_call_id],
+            |row| row.get(0),
+        )?;
+        if existing {
+            return Err(StorageError::Conflict);
+        }
+
+        transaction.execute(
+            "INSERT INTO approvals (
+                approval_id, session_id, run_id, tool_call_id, status,
+                request_json, requested_at, expires_at
+             ) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7)",
+            params![
+                approval_id,
+                session_id,
+                run_id,
+                tool_call_id,
+                request_json,
+                requested_at,
+                expires_at
+            ],
+        )?;
+        transaction.execute(
+            "UPDATE runs SET status = 'waiting_approval', updated_at = ?2 WHERE run_id = ?1",
+            params![run_id, requested_at],
+        )?;
+        transaction.execute(
+            "UPDATE sessions
+             SET status = 'waiting_approval', version = version + 1, updated_at = ?2
+             WHERE session_id = ?1",
+            params![session_id, requested_at],
+        )?;
+        append_session_event_tx(
+            &transaction,
+            session_id,
+            NewEvent {
+                event_type: "approval.requested".to_string(),
+                correlation_id: new_id("corr"),
+                causation_id: None,
+                payload: serde_json::json!({
+                    "approval_id": approval_id,
+                    "run_id": run_id,
+                    "tool_call_id": tool_call_id
+                }),
+            },
+        )?;
+
+        let approval = read_approval(&transaction, &approval_id)?;
+        transaction.commit()?;
+        Ok(approval)
+    }
+
+    pub fn decide_approval(
+        &self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        actor_id: &str,
+        justification: Option<&str>,
+    ) -> Result<ApprovalRecord, StorageError> {
+        validate_non_empty(actor_id, 128, "actor_id")?;
+        if let Some(text) = justification {
+            if text.chars().count() > 2_000 {
+                return Err(StorageError::InvalidInput("justification exceeds 2000 characters"));
+            }
+        }
+        let decided_at = timestamp();
+        let mut connection = self.connection()?;
+        let transaction =
+            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let current = read_approval(&transaction, approval_id)?;
+        if current.status != "pending" {
+            return Err(StorageError::Conflict);
+        }
+
+        let status = if decision.is_approval() {
+            "approved"
+        } else {
+            "denied"
+        };
+        let changed = transaction.execute(
+            "UPDATE approvals
+             SET status = ?2, decision = ?3, actor_id = ?4, justification = ?5, decided_at = ?6
+             WHERE approval_id = ?1 AND status = 'pending'",
+            params![
+                approval_id,
+                status,
+                decision.as_str(),
+                actor_id,
+                justification,
+                decided_at
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StorageError::Conflict);
+        }
+
+        let remaining_pending: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM approvals WHERE run_id = ?1 AND status = 'pending'",
+            [&current.run_id],
+            |row| row.get(0),
+        )?;
+        if remaining_pending == 0 {
+            transaction.execute(
+                "UPDATE runs SET status = 'running', updated_at = ?2
+                 WHERE run_id = ?1 AND status = 'waiting_approval'",
+                params![current.run_id, decided_at],
+            )?;
+            transaction.execute(
+                "UPDATE sessions SET status = 'running', version = version + 1, updated_at = ?2
+                 WHERE session_id = ?1 AND current_run_id = ?3 AND status = 'waiting_approval'",
+                params![current.session_id, decided_at, current.run_id],
+            )?;
+        }
+        append_session_event_tx(
+            &transaction,
+            &current.session_id,
+            NewEvent {
+                event_type: "approval.resolved".to_string(),
+                correlation_id: new_id("corr"),
+                causation_id: None,
+                payload: serde_json::json!({
+                    "approval_id": approval_id,
+                    "run_id": current.run_id,
+                    "decision": decision,
+                    "actor_id": actor_id
+                }),
+            },
+        )?;
+
+        let approval = read_approval(&transaction, approval_id)?;
+        transaction.commit()?;
+        Ok(approval)
+    }
+
+    pub fn get_approval(&self, approval_id: &str) -> Result<ApprovalRecord, StorageError> {
+        let connection = self.connection()?;
+        read_approval(&connection, approval_id)
+    }
+
+    pub fn list_pending_approvals(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<ApprovalRecord>, StorageError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT approval_id, session_id, run_id, tool_call_id, status, request_json,
+                    decision, actor_id, justification, requested_at, decided_at, expires_at
+             FROM approvals WHERE session_id = ?1 AND status = 'pending'
+             ORDER BY requested_at ASC",
+        )?;
+        let rows = statement.query_map([session_id], approval_from_row)?;
+        let mut approvals = Vec::new();
+        for row in rows {
+            approvals.push(row?);
+        }
+        Ok(approvals)
+    }
+
+    pub fn get_run(&self, run_id: &str) -> Result<RunRecord, StorageError> {
+        let connection = self.connection()?;
+        read_run(&connection, run_id)
+    }
+}
+
+fn append_session_event_tx(
+    transaction: &Transaction<'_>,
+    session_id: &str,
+    event: NewEvent,
+) -> Result<EventRecord, StorageError> {
+    validate_event(&event)?;
+    let previous_seq: Option<i64> = transaction
+        .query_row(
+            "SELECT last_event_seq FROM sessions WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let next_seq = previous_seq.ok_or(StorageError::NotFound)? + 1;
+    let occurred_at = timestamp();
+    let event_id = new_id("evt");
+    let payload_json = serde_json::to_string(&event.payload)?;
+
+    transaction.execute(
+        "INSERT INTO session_events (
+            event_id, aggregate_type, aggregate_id, seq, schema_version,
+            event_type, occurred_at, correlation_id, causation_id, payload_json
+         ) VALUES (?1, 'session', ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            event_id,
+            session_id,
+            next_seq,
+            event.event_type,
+            occurred_at,
+            event.correlation_id,
+            event.causation_id,
+            payload_json
+        ],
+    )?;
+    transaction.execute(
+        "UPDATE sessions SET last_event_seq = ?2, version = version + 1, updated_at = ?3
+         WHERE session_id = ?1",
+        params![session_id, next_seq, occurred_at],
+    )?;
+
+    Ok(EventRecord {
+        event_id,
+        aggregate_type: "session".to_string(),
+        aggregate_id: session_id.to_string(),
+        seq: next_seq,
+        schema_version: 1,
+        event_type: event.event_type,
+        occurred_at,
+        correlation_id: event.correlation_id,
+        causation_id: event.causation_id,
+        payload: event.payload,
+    })
+}
+
+fn read_session(
+    connection: &Connection,
+    session_id: &str,
+) -> Result<SessionRecord, StorageError> {
+    connection
+        .query_row(
+            "SELECT session_id, workspace_id, title, status, owner_id, created_at,
+                    updated_at, current_run_id, version, last_event_seq, archived_at
+             FROM sessions WHERE session_id = ?1",
+            [session_id],
+            |row| {
+                Ok(SessionRecord {
+                    session_id: row.get(0)?,
+                    workspace_id: row.get(1)?,
+                    title: row.get(2)?,
+                    status: row.get(3)?,
+                    owner_id: row.get(4)?,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
+                    current_run_id: row.get(7)?,
+                    version: row.get(8)?,
+                    last_event_seq: row.get(9)?,
+                    archived_at: row.get(10)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or(StorageError::NotFound)
+}
+
+fn read_run(connection: &Connection, run_id: &str) -> Result<RunRecord, StorageError> {
+    connection
+        .query_row(
+            "SELECT run_id, session_id, status, created_at, updated_at, completed_at
+             FROM runs WHERE run_id = ?1",
+            [run_id],
+            |row| {
+                Ok(RunRecord {
+                    run_id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    status: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                    completed_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or(StorageError::NotFound)
+}
+
+fn read_approval(
+    connection: &Connection,
+    approval_id: &str,
+) -> Result<ApprovalRecord, StorageError> {
+    connection
+        .query_row(
+            "SELECT approval_id, session_id, run_id, tool_call_id, status, request_json,
+                    decision, actor_id, justification, requested_at, decided_at, expires_at
+             FROM approvals WHERE approval_id = ?1",
+            [approval_id],
+            approval_from_row,
+        )
+        .optional()?
+        .ok_or(StorageError::NotFound)
+}
+
+fn approval_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRecord> {
+    let request_json: String = row.get(5)?;
+    let decision: Option<String> = row.get(6)?;
+    let decision = decision
+        .map(|value| match value.as_str() {
+            "approve_once" => Ok(ApprovalDecision::ApproveOnce),
+            "approve_for_session" => Ok(ApprovalDecision::ApproveForSession),
+            "deny" => Ok(ApprovalDecision::Deny),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        })
+        .transpose()?;
+    let request = serde_json::from_str(&request_json)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+
+    Ok(ApprovalRecord {
+        approval_id: row.get(0)?,
+        session_id: row.get(1)?,
+        run_id: row.get(2)?,
+        tool_call_id: row.get(3)?,
+        status: row.get(4)?,
+        request,
+        decision,
+        actor_id: row.get(7)?,
+        justification: row.get(8)?,
+        requested_at: row.get(9)?,
+        decided_at: row.get(10)?,
+        expires_at: row.get(11)?,
+    })
+}
+
+fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
+    let payload_json: String = row.get(9)?;
+    let payload = serde_json::from_str(&payload_json).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    Ok(EventRecord {
+        event_id: row.get(0)?,
+        aggregate_type: row.get(1)?,
+        aggregate_id: row.get(2)?,
+        seq: row.get(3)?,
+        schema_version: row.get(4)?,
+        event_type: row.get(5)?,
+        occurred_at: row.get(6)?,
+        correlation_id: row.get(7)?,
+        causation_id: row.get(8)?,
+        payload,
+    })
+}
+
+fn validate_event(event: &NewEvent) -> Result<(), StorageError> {
+    let event_type = &event.event_type;
+    if !(3..=160).contains(&event_type.len())
+        || !event_type
+            .chars()
+            .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_' || character == '.')
+        || !event_type.contains('.')
+    {
+        return Err(StorageError::InvalidInput("event_type must be a lowercase dotted event name"));
+    }
+    validate_non_empty(&event.correlation_id, 128, "correlation_id")?;
+    if !event.payload.is_object() {
+        return Err(StorageError::InvalidInput("event payload must be a JSON object"));
+    }
+    Ok(())
+}
+
+fn validate_object(value: &Value) -> Result<(), StorageError> {
+    if !value.is_object() {
+        return Err(StorageError::InvalidInput("approval request must be a JSON object"));
+    }
+    Ok(())
+}
+
+fn validate_non_empty(value: &str, max_length: usize, field: &'static str) -> Result<(), StorageError> {
+    if value.trim().is_empty() || value.chars().count() > max_length {
+        return Err(StorageError::InvalidInput(field));
+    }
+    Ok(())
+}
+
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}_{}", Uuid::now_v7().simple())
+}
+
+fn timestamp() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> SessionStore {
+        SessionStore::in_memory().unwrap()
+    }
+
+    #[test]
+    fn creates_session_and_appends_first_durable_event() {
+        let store = store();
+        let session = store
+            .create_session("wsp_0123456789abcdef", "RockCode", Some("local-user"))
+            .unwrap();
+
+        assert_eq!(session.status, "created");
+        assert_eq!(session.version, 2);
+        assert_eq!(session.last_event_seq, 1);
+        assert!(session.session_id.starts_with("ses_"));
+
+        let events = store.replay_events(&session.session_id, 0, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 1);
+        assert_eq!(events[0].event_type, "session.created");
+    }
+
+    #[test]
+    fn event_sequence_is_monotonic_and_replay_is_exclusive() {
+        let store = store();
+        let session = store
+            .create_session("wsp_0123456789abcdef", "Replay", None)
+            .unwrap();
+
+        for index in 0..3 {
+            store
+                .append_event(
+                    &session.session_id,
+                    NewEvent {
+                        event_type: "message.created".to_string(),
+                        correlation_id: new_id("corr"),
+                        causation_id: None,
+                        payload: serde_json::json!({"index": index}),
+                    },
+                )
+                .unwrap();
+        }
+
+        let events = store.replay_events(&session.session_id, 2, 10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].seq, 3);
+        assert_eq!(events[1].seq, 4);
+        assert!(store.replay_events(&session.session_id, 0, 0).unwrap().len() <= 1);
+    }
+
+    #[test]
+    fn creates_and_finishes_a_run_as_atomic_session_events() {
+        let store = store();
+        let session = store
+            .create_session("wsp_0123456789abcdef", "Run", None)
+            .unwrap();
+        let run = store.create_run(&session.session_id).unwrap();
+
+        assert_eq!(run.status, "running");
+        assert_eq!(store.get_session(&session.session_id).unwrap().current_run_id.as_deref(), Some(run.run_id.as_str()));
+
+        let finished = store.finish_run(&run.run_id, "completed").unwrap();
+        assert_eq!(finished.status, "completed");
+        let updated = store.get_session(&session.session_id).unwrap();
+        assert_eq!(updated.status, "completed");
+        assert_eq!(updated.current_run_id, None);
+
+        let events = store.replay_events(&session.session_id, 0, 10).unwrap();
+        assert_eq!(events.iter().map(|event| event.seq).collect::<Vec<_>>(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn approval_is_durable_and_can_only_be_decided_once() {
+        let store = store();
+        let session = store
+            .create_session("wsp_0123456789abcdef", "Approval", None)
+            .unwrap();
+        let run = store.create_run(&session.session_id).unwrap();
+        let approval = store
+            .record_approval(
+                &session.session_id,
+                &run.run_id,
+                "tcl_0123456789abcdef",
+                serde_json::json!({
+                    "approval_id": "placeholder-is-not-persisted-as-authority",
+                    "title": "Apply workspace patch",
+                    "exact_action": "Write one file",
+                    "target": "src/lib.rs",
+                    "risk": "medium"
+                }),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(approval.status, "pending");
+        assert_eq!(store.list_pending_approvals(&session.session_id).unwrap().len(), 1);
+        assert_eq!(store.get_session(&session.session_id).unwrap().status, "waiting_approval");
+
+        let decided = store
+            .decide_approval(
+                &approval.approval_id,
+                ApprovalDecision::ApproveOnce,
+                "local-user",
+                Some("Reviewed the exact diff."),
+            )
+            .unwrap();
+        assert_eq!(decided.status, "approved");
+        assert_eq!(decided.decision, Some(ApprovalDecision::ApproveOnce));
+        assert_eq!(store.list_pending_approvals(&session.session_id).unwrap().len(), 0);
+        assert_eq!(store.get_session(&session.session_id).unwrap().status, "running");
+
+        let repeated = store.decide_approval(
+            &approval.approval_id,
+            ApprovalDecision::Deny,
+            "local-user",
+            None,
+        );
+        assert!(matches!(repeated, Err(StorageError::Conflict)));
+    }
+
+    #[test]
+    fn refuses_to_start_a_second_concurrent_run() {
+        let store = store();
+        let session = store
+            .create_session("wsp_0123456789abcdef", "Concurrency", None)
+            .unwrap();
+        store.create_run(&session.session_id).unwrap();
+
+        assert!(matches!(
+            store.create_run(&session.session_id),
+            Err(StorageError::Conflict)
+        ));
+    }
+}
