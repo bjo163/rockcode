@@ -44,6 +44,8 @@ The current architecture baseline is maintained in [`docs/specs/`](docs/specs/):
 | [M1.1 — Contract Validation Tooling](docs/specs/m0/M1.1-contract-validation.md) | Local and CI contract validation runner, pinned validators, positive/negative JSON fixtures, and GitHub Actions. |
 | [M0 Architecture & Contracts](docs/specs/m0/README.md) | System context, crate boundaries, REST/WS protocol, domain invariants, threat model, platform matrix, Moonframe consumption, machine schemas, and POC gates. |
 | [M1.5 — Safe Workspace Read Tools](docs/specs/m0/M1.5-safe-workspace-read-tools.md) | Read-only file/list tools, canonical path containment, symlink escape checks, sensitive-path filtering, and bounded output. |
+| [M1.6 — Authenticated Read-Only Agent Execution](docs/specs/m0/M1.6-agentd-readonly-execution.md) | Local provider/runtime/workspace/policy integration through agentd and the experimental execute endpoint. |
+| [M1.7 — SQLite Session, Event and Approval Storage](docs/specs/m0/M1.7-sqlite-session-event-storage.md) | Transactional local session/run/event/approval persistence and current resume limitations. |
 | [Specification Pack README](docs/specs/README.md) | Scope, governing decisions, status, and limitations of the documents. |
 
 ## Local agent execution (experimental)
