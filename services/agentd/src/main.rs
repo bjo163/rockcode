@@ -36,6 +36,7 @@ struct AgentApiState {
     workspace_tools: Arc<WorkspaceToolInvoker>,
     policy: Arc<ReadOnlyWorkspacePolicy>,
     store: Arc<SessionStore>,
+    workspace_id: String,
     tool_definitions: Vec<rockcode_kernel::ToolDefinition>,
 }
 
@@ -498,10 +499,7 @@ async fn create_session(
         ));
     }
 
-    let workspace_id = storage_task(state.store.clone(), |store| {
-        store.get_or_create_workspace_id()
-    })
-    .await?;
+    let workspace_id = state.workspace_id.clone();
     let session = storage_task(state.store.clone(), move |store| {
         store.create_session(&workspace_id, &title, Some("local-user"))
     })
@@ -1037,11 +1035,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let provider = Arc::new(OpenAiCompatibleGateway::from_env()?);
-    let workspace_root = match env::var_os("ROCKCODE_WORKSPACE_ROOT") {
+    let requested_workspace_root = match env::var_os("ROCKCODE_WORKSPACE_ROOT") {
         Some(path) => PathBuf::from(path),
         None => env::current_dir()?,
     };
-    let workspace_tools = Arc::new(WorkspaceToolInvoker::new(workspace_root)?);
+    let workspace_root = std::fs::canonicalize(requested_workspace_root)?;
+    let workspace_root_text = workspace_root.to_string_lossy().to_string();
+    let workspace_tools = Arc::new(WorkspaceToolInvoker::new(&workspace_root)?);
     let policy = Arc::new(ReadOnlyWorkspacePolicy);
     let runtime = Arc::new(Runtime::with_tools(
         provider.clone(),
@@ -1050,6 +1050,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         policy.clone(),
     ));
     let store = Arc::new(open_session_store()?);
+    let workspace_id = store.get_or_create_workspace_id(&workspace_root_text)?;
 
     let state = AgentApiState {
         runtime,
@@ -1057,6 +1058,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         workspace_tools,
         policy,
         store,
+        workspace_id,
         tool_definitions: workspace_tool_definitions(),
     };
 
