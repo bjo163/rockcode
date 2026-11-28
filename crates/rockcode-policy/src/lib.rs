@@ -36,19 +36,31 @@ mod tests {
         let policy = ReadOnlyWorkspacePolicy;
 
         assert_eq!(
-            policy.authorize(&call("workspace.read_file")).await.unwrap(),
+            policy
+                .authorize(&call("workspace.read_file"))
+                .await
+                .unwrap(),
             ToolDecision::Allow
         );
         assert_eq!(
-            policy.authorize(&call("workspace.list_files")).await.unwrap(),
+            policy
+                .authorize(&call("workspace.list_files"))
+                .await
+                .unwrap(),
             ToolDecision::Allow
         );
         assert_eq!(
-            policy.authorize(&call("workspace.write_file")).await.unwrap(),
+            policy
+                .authorize(&call("workspace.write_file"))
+                .await
+                .unwrap(),
             ToolDecision::Deny
         );
         assert_eq!(
-            policy.authorize(&call("workspace.execute")).await.unwrap(),
+            policy
+                .authorize(&call("workspace.execute"))
+                .await
+                .unwrap(),
             ToolDecision::Deny
         );
     }
