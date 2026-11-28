@@ -27,6 +27,8 @@ pub enum StorageError {
     InvalidInput(&'static str),
     #[error("storage mutex was poisoned")]
     Poisoned,
+    #[error("database schema version {0} is newer than this binary supports")]
+    UnsupportedSchema(i64),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -159,6 +161,9 @@ impl SessionStore {
             [],
             |row| row.get(0),
         )?;
+        if current > 1 {
+            return Err(StorageError::UnsupportedSchema(current));
+        }
         if current < 1 {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -294,7 +299,10 @@ impl SessionStore {
 
         let session_id: Option<String> = transaction
             .query_row(
-                "SELECT session_id FROM runs WHERE run_id = ?1 AND status NOT IN ('completed', 'failed', 'cancelled', 'lost')",
+                "SELECT r.session_id FROM runs r
+                 INNER JOIN sessions s ON s.session_id = r.session_id
+                 WHERE r.run_id = ?1 AND s.current_run_id = r.run_id
+                   AND r.status NOT IN ('completed', 'failed', 'cancelled', 'lost')",
                 [run_id],
                 |row| row.get(0),
             )
@@ -353,6 +361,14 @@ impl SessionStore {
         }
         let limit = limit.clamp(1, MAX_REPLAY_LIMIT) as i64;
         let connection = self.connection()?;
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?1)",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StorageError::NotFound);
+        }
         let mut statement = connection.prepare(
             "SELECT event_id, aggregate_type, aggregate_id, seq, schema_version,
                     event_type, occurred_at, correlation_id, causation_id, payload_json
@@ -498,6 +514,14 @@ impl SessionStore {
         if current.status != "pending" {
             return Err(StorageError::Conflict);
         }
+        let allowed = current
+            .request
+            .get("allowed_decisions")
+            .and_then(Value::as_array)
+            .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(decision.as_str())));
+        if !allowed {
+            return Err(StorageError::InvalidInput("decision is not allowed by the approval request"));
+        }
         if let Some(expires_at) = &current.expires_at {
             let expiry = chrono::DateTime::parse_from_rfc3339(expires_at)
                 .map_err(|_| StorageError::InvalidInput("stored expires_at is invalid"))?;
@@ -564,6 +588,91 @@ impl SessionStore {
         let approval = read_approval(&transaction, approval_id)?;
         transaction.commit()?;
         Ok(approval)
+    }
+
+    pub fn expire_pending_approvals(&self) -> Result<usize, StorageError> {
+        let now = timestamp();
+        let mut connection = self.connection()?;
+        let transaction =
+            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut statement = transaction.prepare(
+            "SELECT approval_id, session_id, run_id FROM approvals
+             WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?1
+             ORDER BY expires_at ASC",
+        )?;
+        let rows = statement.query_map([&now], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut expired = Vec::new();
+        for row in rows {
+            expired.push(row?);
+        }
+        drop(statement);
+
+        for (approval_id, session_id, run_id) in &expired {
+            let changed = transaction.execute(
+                "UPDATE approvals SET status = 'expired'
+                 WHERE approval_id = ?1 AND status = 'pending'",
+                [approval_id],
+            )?;
+            if changed != 1 {
+                continue;
+            }
+            append_session_event_tx(
+                &transaction,
+                session_id,
+                NewEvent {
+                    event_type: "approval.expired".to_string(),
+                    correlation_id: new_id("corr"),
+                    causation_id: None,
+                    payload: serde_json::json!({
+                        "approval_id": approval_id,
+                        "run_id": run_id
+                    }),
+                },
+            )?;
+
+            let remaining: i64 = transaction.query_row(
+                "SELECT COUNT(*) FROM approvals WHERE run_id = ?1 AND status = 'pending'",
+                [run_id],
+                |row| row.get(0),
+            )?;
+            if remaining == 0 {
+                transaction.execute(
+                    "UPDATE runs SET status = 'failed', updated_at = ?2, completed_at = ?2
+                     WHERE run_id = ?1 AND status = 'waiting_approval'",
+                    params![run_id, now],
+                )?;
+                transaction.execute(
+                    "UPDATE sessions
+                     SET current_run_id = NULL, status = 'failed',
+                         version = version + 1, updated_at = ?2
+                     WHERE session_id = ?1 AND current_run_id = ?3",
+                    params![session_id, now, run_id],
+                )?;
+                append_session_event_tx(
+                    &transaction,
+                    session_id,
+                    NewEvent {
+                        event_type: "run.failed".to_string(),
+                        correlation_id: new_id("corr"),
+                        causation_id: None,
+                        payload: serde_json::json!({
+                            "run_id": run_id,
+                            "reason": "approval_expired"
+                        }),
+                    },
+                )?;
+            }
+        }
+
+        transaction.commit()?;
+        Ok(expired.len())
     }
 
     pub fn get_approval(&self, approval_id: &str) -> Result<ApprovalRecord, StorageError> {
@@ -810,7 +919,22 @@ fn validate_approval_request(value: &Value) -> Result<(), StorageError> {
             .get(field)
             .and_then(Value::as_str)
             .ok_or(StorageError::InvalidInput("approval request is missing a required text field"))?;
-        validate_non_empty(field_value, 12_000, "approval request field")?;
+        let maximum = match field {
+            "title" => 200,
+            "exact_action" => 12_000,
+            "target" => 4_096,
+            "risk" => 16,
+            "capability" => 128,
+            "policy_revision" => 128,
+            _ => 128,
+        };
+        validate_non_empty(field_value, maximum, "approval request field")?;
+    }
+    if !matches!(
+        object.get("risk").and_then(Value::as_str),
+        Some("low" | "medium" | "high" | "critical" | "unknown")
+    ) {
+        return Err(StorageError::InvalidInput("approval risk is invalid"));
     }
     let executor = object
         .get("executor")
@@ -985,6 +1109,140 @@ mod tests {
             None,
         );
         assert!(matches!(repeated, Err(StorageError::Conflict)));
+    }
+
+    #[test]
+    fn persists_sessions_events_and_approvals_across_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("rockcode.sqlite3");
+        let (session_id, approval_id);
+        {
+            let store = SessionStore::open(&database).unwrap();
+            let session = store
+                .create_session("wsp_0123456789abcdef", "Persistent", None)
+                .unwrap();
+            let run = store.create_run(&session.session_id).unwrap();
+            let approval = store
+                .record_approval(
+                    &session.session_id,
+                    &run.run_id,
+                    "tcl_0123456789abcdef",
+                    serde_json::json!({
+                        "title": "Run a constrained command",
+                        "exact_action": "Execute the approved command in the sandbox",
+                        "target": "workspace",
+                        "risk": "high",
+                        "capability": "process.exec",
+                        "policy_revision": "policy-v1",
+                        "executor": {
+                            "executor_id": "exe_0123456789abcdef",
+                            "kind": "local",
+                            "display_name": "Local executor"
+                        }
+                    }),
+                    None,
+                )
+                .unwrap();
+            session_id = session.session_id;
+            approval_id = approval.approval_id;
+        }
+
+        let reopened = SessionStore::open(&database).unwrap();
+        assert_eq!(
+            reopened.get_session(&session_id).unwrap().status,
+            "waiting_approval"
+        );
+        assert_eq!(
+            reopened.get_approval(&approval_id).unwrap().status,
+            "pending"
+        );
+        assert_eq!(reopened.replay_events(&session_id, 0, 20).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn expires_pending_approvals_and_fails_closed_when_last_one_expires() {
+        let store = store();
+        let session = store
+            .create_session("wsp_0123456789abcdef", "Expiry", None)
+            .unwrap();
+        let run = store.create_run(&session.session_id).unwrap();
+        let approval = store
+            .record_approval(
+                &session.session_id,
+                &run.run_id,
+                "tcl_0123456789abcdef",
+                serde_json::json!({
+                    "title": "Run a constrained command",
+                    "exact_action": "Execute the approved command in the sandbox",
+                    "target": "workspace",
+                    "risk": "high",
+                    "capability": "process.exec",
+                    "policy_revision": "policy-v1",
+                    "executor": {
+                        "executor_id": "exe_0123456789abcdef",
+                        "kind": "local",
+                        "display_name": "Local executor"
+                    }
+                }),
+                None,
+            )
+            .unwrap();
+
+        {
+            let connection = store.connection().unwrap();
+            connection
+                .execute(
+                    "UPDATE approvals SET expires_at = ?2 WHERE approval_id = ?1",
+                    params![approval.approval_id, "2000-01-01T00:00:00Z"],
+                )
+                .unwrap();
+        }
+
+        assert_eq!(store.expire_pending_approvals().unwrap(), 1);
+        assert_eq!(store.get_approval(&approval.approval_id).unwrap().status, "expired");
+        assert_eq!(store.get_run(&run.run_id).unwrap().status, "failed");
+        assert_eq!(store.get_session(&session.session_id).unwrap().status, "failed");
+    }
+
+    #[test]
+    fn rejects_decisions_not_listed_in_the_approval_request() {
+        let store = store();
+        let session = store
+            .create_session("wsp_0123456789abcdef", "Decision scope", None)
+            .unwrap();
+        let run = store.create_run(&session.session_id).unwrap();
+        let approval = store
+            .record_approval(
+                &session.session_id,
+                &run.run_id,
+                "tcl_0123456789abcdef",
+                serde_json::json!({
+                    "title": "Review operation",
+                    "exact_action": "Apply one change",
+                    "target": "src/main.rs",
+                    "risk": "medium",
+                    "capability": "workspace.write",
+                    "policy_revision": "policy-v1",
+                    "allowed_decisions": ["deny"],
+                    "executor": {
+                        "executor_id": "exe_0123456789abcdef",
+                        "kind": "local",
+                        "display_name": "Local executor"
+                    }
+                }),
+                None,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            store.decide_approval(
+                &approval.approval_id,
+                ApprovalDecision::ApproveOnce,
+                "local-user",
+                None
+            ),
+            Err(StorageError::InvalidInput(_))
+        ));
     }
 
     #[test]
