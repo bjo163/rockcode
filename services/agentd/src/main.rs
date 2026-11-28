@@ -8,7 +8,7 @@ use std::{
 
 use async_trait::async_trait;
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, State},
     http::StatusCode,
     routing::post,
     Json, Router,
@@ -102,10 +102,17 @@ fn status_label(status: RunStatus) -> &'static str {
 
 async fn execute_agent(
     State(state): State<AgentApiState>,
-    Json(request): Json<ExecuteRequest>,
+    request: Result<Json<ExecuteRequest>, JsonRejection>,
 ) -> Result<Json<ExecuteResponse>, (StatusCode, Json<ErrorResp>)> {
+    let Json(request) = request.map_err(|_| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Request body must be valid JSON with a prompt field.",
+        )
+    })?;
     let prompt = validate_prompt(&request.prompt)
-        .map_err(|message| api_error(StatusCode::BAD_REQUEST, "invalid_prompt", message))?;
+        .map_err(|message| api_error(StatusCode::BAD_REQUEST, "invalid_request", message))?;
 
     let cancellation = CancellationToken::new();
     let run = tokio::time::timeout(
@@ -121,14 +128,14 @@ async fn execute_agent(
     .map_err(|_| {
         api_error(
             StatusCode::GATEWAY_TIMEOUT,
-            "agent_timeout",
+            "deadline_exceeded",
             "The agent run exceeded its time limit.",
         )
     })?
     .map_err(|_| {
         api_error(
             StatusCode::BAD_GATEWAY,
-            "agent_execution_failed",
+            "upstream_error",
             "The agent could not complete the request.",
         )
     })?;
