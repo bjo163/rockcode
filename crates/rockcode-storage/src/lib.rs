@@ -236,8 +236,7 @@ impl SessionStore {
         let run_id = new_id("run");
         let now = timestamp();
         let mut connection = self.connection()?;
-        let transaction =
-            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let session_state: Option<(Option<String>, String)> = transaction
             .query_row(
@@ -292,8 +291,7 @@ impl SessionStore {
         let event_type = format!("run.{terminal_status}");
         let now = timestamp();
         let mut connection = self.connection()?;
-        let transaction =
-            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let session_id: Option<String> = transaction
             .query_row(
@@ -341,8 +339,7 @@ impl SessionStore {
     ) -> Result<EventRecord, StorageError> {
         validate_event(&event)?;
         let mut connection = self.connection()?;
-        let transaction =
-            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = append_session_event_tx(&transaction, session_id, event)?;
         transaction.commit()?;
         Ok(record)
@@ -409,8 +406,7 @@ impl SessionStore {
         let approval_id = new_id("apr");
         let requested_at = timestamp();
         let mut connection = self.connection()?;
-        let transaction =
-            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let workspace_id: Option<String> = transaction
             .query_row(
@@ -528,8 +524,7 @@ impl SessionStore {
         }
         let decided_at = timestamp();
         let mut connection = self.connection()?;
-        let transaction =
-            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let current = read_approval(&transaction, approval_id)?;
         if current.status != "pending" {
@@ -620,8 +615,7 @@ impl SessionStore {
     pub fn expire_pending_approvals(&self) -> Result<usize, StorageError> {
         let now = timestamp();
         let mut connection = self.connection()?;
-        let transaction =
-            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let mut statement = transaction.prepare(
             "SELECT approval_id, session_id, run_id FROM approvals
