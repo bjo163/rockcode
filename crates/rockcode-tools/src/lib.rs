@@ -43,7 +43,8 @@ struct DirectoryListing {
 
 impl WorkspaceToolInvoker {
     pub fn new(root: impl AsRef<Path>) -> Result<Self, WorkspaceToolsError> {
-        let canonical_root = fs::canonicalize(root).map_err(|_| WorkspaceToolsError::InvalidRoot)?;
+        let canonical_root =
+            fs::canonicalize(root).map_err(|_| WorkspaceToolsError::InvalidRoot)?;
         if !canonical_root.is_dir() {
             return Err(WorkspaceToolsError::InvalidRoot);
         }
@@ -130,7 +131,9 @@ fn read_file(root: &Path, arguments: &Value) -> Result<String, KernelError> {
     }
 
     let canonical = canonicalize_inside_root(root, &relative)?;
-    let canonical_relative = canonical.strip_prefix(root).map_err(|_| KernelError::Tool)?;
+    let canonical_relative = canonical
+        .strip_prefix(root)
+        .map_err(|_| KernelError::Tool)?;
     if is_sensitive_path(canonical_relative) {
         return Err(KernelError::Tool);
     }
@@ -168,7 +171,9 @@ fn list_files(root: &Path, arguments: &Value) -> Result<String, KernelError> {
     } else {
         canonicalize_inside_root(root, &relative)?
     };
-    let canonical_relative = directory.strip_prefix(root).map_err(|_| KernelError::Tool)?;
+    let canonical_relative = directory
+        .strip_prefix(root)
+        .map_err(|_| KernelError::Tool)?;
     if is_sensitive_path(canonical_relative) || !directory.is_dir() {
         return Err(KernelError::Tool);
     }
@@ -390,7 +395,11 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let workspace = TempWorkspace::new();
-        let outside = workspace.path.parent().unwrap().join("rockcode-symlink-outside.txt");
+        let outside = workspace
+            .path
+            .parent()
+            .unwrap()
+            .join("rockcode-symlink-outside.txt");
         fs::write(&outside, "outside").unwrap();
         symlink(&outside, workspace.path.join("linked.txt")).unwrap();
         let invoker = WorkspaceToolInvoker::new(&workspace.path).unwrap();
@@ -464,8 +473,7 @@ mod tests {
         assert_eq!(definitions[0].name, READ_FILE_TOOL);
         assert_eq!(definitions[1].name, LIST_FILES_TOOL);
         assert!(definitions.iter().all(|definition| {
-            definition.name != "workspace.write_file"
-                && definition.name != "workspace.execute"
+            definition.name != "workspace.write_file" && definition.name != "workspace.execute"
         }));
     }
 }
