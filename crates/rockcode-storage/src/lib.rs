@@ -537,7 +537,7 @@ impl SessionStore {
         transaction.execute(
             "UPDATE runs
              SET status = ?2, updated_at = ?3, completed_at = ?3,
-                 checkpoint_json = NULL, checkpoint_version = NULL
+                 checkpoint_json = NULL, checkpoint_version = NULL, checkpoint_state = 'ready'
              WHERE run_id = ?1",
             params![run_id, terminal_status, now],
         )?;
@@ -930,7 +930,7 @@ impl SessionStore {
             let failed = transaction.execute(
                 "UPDATE runs
                  SET status = 'failed', updated_at = ?2, completed_at = ?2,
-                     checkpoint_json = NULL, checkpoint_version = NULL
+                     checkpoint_json = NULL, checkpoint_version = NULL, checkpoint_state = 'ready'
                  WHERE run_id = ?1 AND status = 'waiting_approval'",
                 params![run_id, now],
             )?;
@@ -1027,7 +1027,7 @@ impl SessionStore {
         transaction.execute(
             "UPDATE runs
              SET status = 'waiting_approval', updated_at = ?2,
-                 checkpoint_json = ?3, checkpoint_version = 1
+                 checkpoint_json = ?3, checkpoint_version = 1, checkpoint_state = 'ready'
              WHERE run_id = ?1",
             params![run_id, now, checkpoint_json],
         )?;
@@ -1117,6 +1117,56 @@ impl SessionStore {
         Ok(records)
     }
 
+    pub fn claim_run_checkpoint(&self, run_id: &str) -> Result<Value, StorageError> {
+        let now = timestamp();
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session_id: Option<String> = transaction
+            .query_row(
+                "SELECT s.session_id FROM runs r
+                 INNER JOIN sessions s ON s.session_id = r.session_id
+                 WHERE r.run_id = ?1 AND s.current_run_id = r.run_id
+                   AND r.status IN ('running', 'waiting_approval')
+                   AND r.checkpoint_json IS NOT NULL
+                   AND r.checkpoint_state = 'ready'",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let session_id = session_id.ok_or(StorageError::Conflict)?;
+        let changed = transaction.execute(
+            "UPDATE runs
+             SET checkpoint_state = 'claimed', status = 'running', updated_at = ?2
+             WHERE run_id = ?1 AND checkpoint_state = 'ready'",
+            params![run_id, now],
+        )?;
+        if changed != 1 {
+            return Err(StorageError::Conflict);
+        }
+        transaction.execute(
+            "UPDATE sessions SET status = 'running', version = version + 1, updated_at = ?2
+             WHERE session_id = ?1 AND current_run_id = ?3",
+            params![session_id, now, run_id],
+        )?;
+        let checkpoint: String = transaction.query_row(
+            "SELECT checkpoint_json FROM runs WHERE run_id = ?1",
+            [run_id],
+            |row| row.get(0),
+        )?;
+        append_session_event_tx(
+            &transaction,
+            &session_id,
+            NewEvent {
+                event_type: "run.resume_started".to_string(),
+                correlation_id: new_id("corr"),
+                causation_id: None,
+                payload: serde_json::json!({"run_id": run_id}),
+            },
+        )?;
+        transaction.commit()?;
+        Ok(serde_json::from_str(&checkpoint)?)
+    }
+
     pub fn load_run_checkpoint(&self, run_id: &str) -> Result<Value, StorageError> {
         let connection = self.connection()?;
         let checkpoint: Option<String> = connection
@@ -1179,7 +1229,7 @@ impl SessionStore {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let mut statement = transaction.prepare(
-            "SELECT r.run_id, r.session_id, r.checkpoint_json
+            "SELECT r.run_id, r.session_id, r.checkpoint_json, r.checkpoint_state
              FROM runs r
              INNER JOIN sessions s ON s.session_id = r.session_id
              WHERE s.current_run_id = r.run_id
@@ -1191,6 +1241,7 @@ impl SessionStore {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
             ))
         })?;
         let mut interrupted = Vec::new();
@@ -1199,8 +1250,8 @@ impl SessionStore {
         }
         drop(statement);
 
-        for (run_id, session_id, checkpoint) in &interrupted {
-            if checkpoint.is_some() {
+        for (run_id, session_id, checkpoint, checkpoint_state) in &interrupted {
+            if checkpoint.is_some() && checkpoint_state == "ready" {
                 transaction.execute(
                     "UPDATE runs SET status = 'waiting_approval', updated_at = ?2
                      WHERE run_id = ?1",
@@ -1228,7 +1279,8 @@ impl SessionStore {
             } else {
                 transaction.execute(
                     "UPDATE runs
-                     SET status = 'failed', updated_at = ?2, completed_at = ?2
+                     SET status = 'failed', updated_at = ?2, completed_at = ?2,
+                         checkpoint_json = NULL, checkpoint_version = NULL, checkpoint_state = 'ready'
                      WHERE run_id = ?1",
                     params![run_id, now],
                 )?;
