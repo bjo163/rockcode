@@ -96,13 +96,20 @@ async fn capabilities() -> Json<CapabilitiesResp> {
         minimum_client_version: "0.1.0".to_string(),
         protocol_versions: vec!["v1".to_string()],
         event_schema_versions: vec![1],
-        features: vec!["health".to_string(), "capabilities".to_string()],
+        features: vec![
+            "health".to_string(),
+            "capabilities".to_string(),
+            "agent.execute".to_string(),
+            "workspace.read_file".to_string(),
+            "workspace.list_files".to_string(),
+        ],
         executors: vec![ExecutorCapability {
             kind: "local".to_string(),
-            available: false,
+            available: true,
             limitations: vec![
-                "Workspace execution is not enabled in this build.".to_string(),
-                "No filesystem or shell tools are exposed by the server yet.".to_string(),
+                "Only bounded read-only workspace tools are exposed.".to_string(),
+                "Workspace writes, terminal execution and Git mutations are disabled.".to_string(),
+                "The synchronous execute endpoint is not a durable session API.".to_string(),
             ],
         }],
     })
