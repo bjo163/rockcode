@@ -220,27 +220,60 @@ impl SessionStore {
         self.connection.lock().map_err(|_| StorageError::Poisoned)
     }
 
-    pub fn get_or_create_workspace_id(&self) -> Result<String, StorageError> {
+    pub fn get_or_create_workspace_id(
+        &self,
+        workspace_root: &str,
+    ) -> Result<String, StorageError> {
+        validate_non_empty(workspace_root, 4_096, "workspace_root")?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<String> = transaction
+
+        let existing_id: Option<String> = transaction
             .query_row(
                 "SELECT value FROM app_metadata WHERE key = 'default_workspace_id'",
                 [],
                 |row| row.get(0),
             )
             .optional()?;
-        let workspace_id = if let Some(value) = existing {
-            value
-        } else {
-            let value = new_id("wsp");
-            transaction.execute(
-                "INSERT INTO app_metadata (key, value, updated_at)
-                 VALUES ('default_workspace_id', ?1, ?2)",
-                params![value, timestamp()],
-            )?;
-            value
+        let existing_root: Option<String> = transaction
+            .query_row(
+                "SELECT value FROM app_metadata WHERE key = 'default_workspace_root'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let workspace_id = match (existing_id, existing_root) {
+            (Some(id), Some(root)) if root == workspace_root => id,
+            (Some(_), Some(_)) => return Err(StorageError::Conflict),
+            (Some(id), None) => {
+                transaction.execute(
+                    "INSERT INTO app_metadata (key, value, updated_at)
+                     VALUES ('default_workspace_root', ?1, ?2)",
+                    params![workspace_root, timestamp()],
+                )?;
+                id
+            }
+            (None, Some(_)) => return Err(StorageError::InvalidInput(
+                "workspace metadata is incomplete",
+            )),
+            (None, None) => {
+                let id = new_id("wsp");
+                let now = timestamp();
+                transaction.execute(
+                    "INSERT INTO app_metadata (key, value, updated_at)
+                     VALUES ('default_workspace_id', ?1, ?2)",
+                    params![id, now],
+                )?;
+                transaction.execute(
+                    "INSERT INTO app_metadata (key, value, updated_at)
+                     VALUES ('default_workspace_root', ?1, ?2)",
+                    params![workspace_root, now],
+                )?;
+                id
+            }
         };
+
         transaction.commit()?;
         Ok(workspace_id)
     }
@@ -1654,6 +1687,22 @@ mod tests {
 
     fn store() -> SessionStore {
         SessionStore::in_memory().unwrap()
+    }
+
+    #[test]
+    fn default_workspace_identity_is_pinned_to_its_canonical_root() {
+        let store = store();
+        let first = store
+            .get_or_create_workspace_id("/srv/projects/rockcode")
+            .unwrap();
+        let same = store
+            .get_or_create_workspace_id("/srv/projects/rockcode")
+            .unwrap();
+        assert_eq!(first, same);
+        assert!(matches!(
+            store.get_or_create_workspace_id("/srv/projects/another-project"),
+            Err(StorageError::Conflict)
+        ));
     }
 
     #[test]
