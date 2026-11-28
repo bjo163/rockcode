@@ -22,6 +22,9 @@ M0 does not create application source code, build scripts, Cargo crates, databas
 8. [M0 Validation & Proof-of-Concept Gates](08-validation-and-poc-gates.md) — decision closure, required experiments, acceptance evidence and M1 entry criteria.
 9. [Validation Status & Audit Log](09-validation-status-and-audit-log.md) — checks performed, checks not run, and M0/M1 stage status.
 10. [M1.1 Contract Validation Tooling](M1.1-contract-validation.md) — local validator runner, pinned tools, fixtures and CI workflow.
+11. [M1.5 Safe Workspace Read Tools](M1.5-safe-workspace-read-tools.md) — bounded read-only workspace file and directory operations.
+12. [M1.6 Authenticated Read-Only Agent Execution](M1.6-agentd-readonly-execution.md) — local agentd provider/runtime/tool/policy integration and API boundary.
+13. [M1.7 SQLite Session, Event and Approval Storage](M1.7-sqlite-session-event-storage.md) — local transactional persistence adapter and current recovery limits.
 
 ## Machine-readable contracts
 
@@ -73,7 +76,7 @@ A contradiction must be fixed at the owning source and linked documents updated 
 | Moonframe consumption boundary | This package |
 | POC and M1 exit criteria | This package |
 | Contract validation tooling | Added; first CI run pending |
-| Product runtime/UI source implementation | **Not started** |
+| Product runtime/UI source implementation | Backend milestones M1.2–M1.6 merged; M1.7 SQLite storage under CI review; UI still not implemented |
 
 ## Change control
 

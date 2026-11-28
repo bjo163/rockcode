@@ -31,6 +31,16 @@ The detailed M0 package is in [`m0/README.md`](m0/README.md). It includes eight 
 - Default RockCode visual direction: Moonframe `moonpunk` with original RockCode industrial-engineering brand assets; `mooncrash` remains a complete alternative skin rather than a mixed skin recipe.
 - The UI package stack is shared by Desktop and Web; agent state and authorization remain backend-owned.
 
+## Implementation notes
+
+The architecture and protocol baseline is now being implemented in small, CI-gated milestones:
+
+- [M1.5 — Safe Workspace Read Tools](m0/M1.5-safe-workspace-read-tools.md)
+- [M1.6 — Authenticated Read-Only Agent Execution](m0/M1.6-agentd-readonly-execution.md)
+- [M1.7 — SQLite Session, Event and Approval Storage](m0/M1.7-sqlite-session-event-storage.md)
+
+These notes distinguish merged implementation, CI review and remaining integration work. A storage adapter or route is not considered a complete user-facing capability until the full runtime path and recovery behavior are implemented.
+
 ## Status and limits
 
 These are architecture-planning artifacts, not implementation commits. The Moonframe runtime is a separate existing repository; RockCode UI integration and consumer compatibility still require a pinned-dependency smoke test. No source repository was modified, no code was forked, and no upstream build/test/security suite was run as part of creating these specifications. Platform and license claims must be revalidated at the exact source commit before code adoption.

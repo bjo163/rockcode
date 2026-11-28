@@ -7,24 +7,25 @@ item must have code evidence and a passing required CI run.
 | # | Milestone | Item | Status | Notes |
 |---|---|---|---|---|
 | 1 | M1.1 | Contract-validation tooling | complete | Strict contract validator merged to main. |
-| 2 | M1.2 | Authenticated loopback server bootstrap and typed health/capabilities | complete | PR #1 merged; versioned v1 routes, exact bearer check, loopback-only bind and typed SDK. |
-| 3 | M1.2 | Deterministic runtime lifecycle tests | complete | Success and pre-cancelled run tests pass on Ubuntu and Windows. |
-| 4 | M1.3 | Provider-neutral completion contracts | complete | PR #2 merged; canonical message roles, completion request and response types. |
-| 5 | M1.3 | OpenAI-compatible gateway adapter | complete | PR #2 merged; HTTPS via native roots, loopback-only plaintext, env configuration, 90s timeout and response parsing. |
-| 6 | M1.4 | Structured tool-call types and OpenAI-compatible wire mapping | complete | PR #4 merged; provider-neutral tool definitions/calls/results and duplicate/JSON validation. |
-| 7 | M1.4 | Bounded runtime orchestration and policy decisions | complete | PR #4 merged; max 16 turns, cancellation, JSON Schema validation, batch approval boundary and default deny/approval behavior. |
-| 8 | M1.5 | Read-only workspace file/list tools | complete | PR #5 merged; canonical path containment, symlink escape rejection, credential-path filtering, 512 KiB read and 200-entry listing limits. |
-| 9 | M1.6 | Read-only policy and authenticated agentd endpoint | in-review | Provider → runtime → workspace tools; 20k prompt, 64 KiB body, eight turns, five-minute timeout and loopback-only HTTP. |
-| 10 | M1.7 | Durable sessions, event persistence and approval resumption | queued | SQLite migrations, event sequence/replay, resumable pending approvals. |
-| 11 | M1.8 | Workspace write/patch tools and terminal execution | queued | Explicit approval, path containment, diff preview, audit events and OS sandbox enforcement. |
-| 12 | M1.9 | Windows sandbox and isolated workers | queued | No arbitrary shell before enforced OS isolation and adversarial tests. |
-| 13 | M1.10 | Tauri Desktop + React workbench | queued | Windows-first UI, project picker, transcript, task activity, diff, terminal and settings. |
-| 14 | M1.11 | Packaging, updates and release gates | queued | Installer, signed binaries, upgrade/rollback, SBOM, provenance and release smoke tests. |
+| 2 | M1.2 | Authenticated loopback server bootstrap and typed health/capabilities | complete | PR #1 merged; versioned v1 routes, bearer auth, loopback bind and typed SDK. |
+| 3 | M1.2 | Deterministic runtime lifecycle tests | complete | Success/cancellation tests pass on Ubuntu and Windows. |
+| 4 | M1.3 | Provider-neutral completion contracts and OpenAI-compatible gateway | complete | PR #2 merged; env-configured secrets, HTTPS for remote provider URLs and 90s timeout. |
+| 5 | M1.4 | Structured tool-call contracts and bounded orchestration | complete | PR #4 merged; JSON Schema validation, max 16 turns, cancellation and all-or-none approval boundary. |
+| 6 | M1.5 | Read-only workspace file/list tools | complete | PR #5 merged; canonical containment, symlink escape rejection, sensitive-path filters and bounded output. |
+| 7 | M1.6 | Authenticated local agentd execution endpoint | complete | PR #6 merged; provider → runtime → read-only tools, max 8 turns, five-minute timeout, loopback only. |
+| 8 | M1.7 | SQLite session/run/event and approval persistence adapter | in-review | Transactional append and per-session sequence, exclusive replay cursor, persistent pending approvals, single-decision transition, expiry/fail-closed behavior. Runtime restore/resume is not yet integrated. |
+| 9 | M1.8 | Agent session APIs, runtime checkpoint and approval resumption | queued | Durable prompt/turn/tool-call checkpoint, restart recovery, approve/deny resume and event replay through agentd. |
+| 10 | M1.9 | Workspace write/patch tools | queued | Diff preview, path/symlink safety, approval gate, audit trail; no arbitrary writes before verified boundary. |
+| 11 | M1.10 | Terminal execution and OS sandbox | queued | Separate approval, process lifecycle, environment filtering, enforceable Linux/Windows sandbox; fail closed if unavailable. |
+| 12 | M1.11 | Tauri Desktop + React workbench | queued | Windows-first project picker, transcript, task activity, diff, settings and runtime connection. |
+| 13 | M1.12 | Packaging, updates and release gates | queued | Installer, signatures, update/rollback, SBOM, provenance and cross-platform smoke tests. |
 
 ## Acceptance rules
 
-- Each task is small, testable, and committed with its implementation and tests.
-- A task is not complete because a specification or placeholder crate exists.
+- Each task is small, testable, committed with implementation and tests.
+- A specification or placeholder crate is not implementation evidence.
 - Rust CI must pass on Ubuntu and Windows; contract validation must pass when contracts/docs change.
-- cargo deny is a strict pinned required gate; do not suppress advisories, source checks or license findings.
+- cargo deny is a strict required gate; do not suppress advisories, source checks or license findings.
+- SQLite is isolated to rockcode-storage; the kernel/runtime must not import database drivers.
+- Policy decisions and OS/container sandbox enforcement remain separate.
 - Never merge a red or unverified change into main.
