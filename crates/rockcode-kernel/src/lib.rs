@@ -191,12 +191,25 @@ pub enum RunStatus {
     Cancelled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentContinuation {
+    pub messages: Vec<ChatMessage>,
+    pub tool_definitions: Vec<ToolDefinition>,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_decisions: Vec<ToolDecision>,
+    pub turns_used: u8,
+    pub max_turns: u8,
+    pub executed_tools: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentRun {
     pub status: RunStatus,
     pub final_text: String,
     pub executed_tools: usize,
     pub pending_approvals: Vec<String>,
+    pub continuation: Option<AgentContinuation>,
+    pub messages: Vec<ChatMessage>,
 }
 
 pub fn transition(run_status: RunStatus, action: &str) -> Result<RunStatus, KernelError> {
