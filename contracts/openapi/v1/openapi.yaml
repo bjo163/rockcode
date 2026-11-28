@@ -859,30 +859,6 @@ components:
               message: The operation conflicts with the current resource state.
               retryable: true
               request_id: req_example_000000000000
-    SessionNotActive:
-      description: Target session is completed or archived and cannot accept the command.
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/ErrorResponse'
-          example:
-            error:
-              code: session_not_active
-              message: The session is not active and cannot accept new input.
-              retryable: false
-              request_id: req_example_000000000000
-    AlreadyDecided:
-      description: The approval already holds a terminal decision.
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/ErrorResponse'
-          example:
-            error:
-              code: already_decided
-              message: This approval has already been decided.
-              retryable: false
-              request_id: req_example_000000000000
     NotAwaitingInput:
       description: The question is not currently awaiting an answer; it may succeed once the agent asks.
       content:
@@ -1150,47 +1126,6 @@ components:
         correlation_id: { type: string }
         causation_id: { type: [string, "null"] }
         payload: { type: object }
-    CreateSession:
-      type: object
-      required: [workspace_id]
-      additionalProperties: false
-      properties:
-        workspace_id: { type: string }
-        title: { type: string, maxLength: 240 }
-        agent_profile_id: { type: string }
-        model:
-          type: object
-          required: [provider_id, model_id]
-          properties:
-            provider_id: { type: string }
-            model_id: { type: string }
-    SessionList:
-      type: object
-      required: [items]
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '../../json-schema/v1/session.schema.json'
-        next_cursor: { type: string }
-    SubmitTurn:
-      type: object
-      required: [content]
-      additionalProperties: false
-      properties:
-        content:
-          type: array
-          minItems: 1
-          items:
-            type: object
-            required: [type]
-            properties:
-              type: { type: string, enum: [text, image_ref, file_ref] }
-              text: { type: string }
-              artifact_id: { type: string }
-              media_type: { type: string }
-        mode: { type: string, enum: [build, plan, review] }
-        client_message_id: { type: string }
     AgentExecuteRequest:
       type: object
       required: [prompt]
@@ -1214,15 +1149,6 @@ components:
         pending_approvals:
           type: array
           items: { type: string }
-    RunReceipt:
-      type: object
-      required: [run_id, session_id, status, accepted_at]
-      additionalProperties: false
-      properties:
-        run_id: { type: string }
-        session_id: { type: string }
-        status: { type: string, enum: [queued, starting, running] }
-        accepted_at: { type: string, format: date-time }
     SessionSnapshot:
       type: object
       required: [session, snapshot_seq, messages, events]
