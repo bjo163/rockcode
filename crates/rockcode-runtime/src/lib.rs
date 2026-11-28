@@ -1,10 +1,13 @@
 use rockcode_kernel::{
-    transition, AgentRun, CancellationToken, ChatMessage, CompletionRequest, EventSink,
-    KernelError, ModelGateway, RunStatus, ToolCall, ToolDecision, ToolDefinition, ToolInvoker,
-    ToolPolicy,
+    transition, AgentContinuation, AgentRun, CancellationToken, ChatMessage, CompletionRequest,
+    EventSink, KernelError, ModelGateway, RunStatus, ToolCall, ToolDecision, ToolDefinition,
+    ToolInvoker, ToolPolicy,
 };
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 const MAX_AGENT_TURNS: u8 = 16;
 
@@ -49,7 +52,7 @@ impl Runtime {
 
     pub async fn run_agent(
         &self,
-        mut messages: Vec<ChatMessage>,
+        messages: Vec<ChatMessage>,
         tool_definitions: Vec<ToolDefinition>,
         token: &CancellationToken,
         max_turns: u8,
@@ -60,9 +63,121 @@ impl Runtime {
 
         transition(RunStatus::Pending, "start")?;
         self.emit_event(json!({"type": "run.started"})).await?;
-        let mut executed_tools = 0;
+        self.run_agent_loop(messages, tool_definitions, token, 0, max_turns, 0)
+            .await
+    }
 
-        for _turn in 0..max_turns {
+    pub async fn resume_agent(
+        &self,
+        continuation: AgentContinuation,
+        resolutions: Vec<(String, ToolDecision)>,
+        token: &CancellationToken,
+    ) -> Result<AgentRun, KernelError> {
+        if continuation.max_turns == 0
+            || continuation.max_turns > MAX_AGENT_TURNS
+            || continuation.turns_used >= continuation.max_turns
+            || continuation.tool_calls.len() != continuation.tool_decisions.len()
+        {
+            return Err(KernelError::Tool);
+        }
+
+        let pending_ids: HashSet<String> = continuation
+            .tool_calls
+            .iter()
+            .zip(&continuation.tool_decisions)
+            .filter(|(_, decision)| **decision == ToolDecision::ApprovalRequired)
+            .map(|(call, _)| call.id.clone())
+            .collect();
+        if pending_ids.is_empty() {
+            return Err(KernelError::Tool);
+        }
+
+        let mut resolved = HashMap::with_capacity(resolutions.len());
+        for (tool_call_id, decision) in resolutions {
+            if !pending_ids.contains(&tool_call_id)
+                || decision == ToolDecision::ApprovalRequired
+                || resolved.insert(tool_call_id, decision).is_some()
+            {
+                return Err(KernelError::Tool);
+            }
+        }
+        if resolved.len() != pending_ids.len() {
+            return Err(KernelError::Tool);
+        }
+
+        let mut decisions = continuation.tool_decisions.clone();
+        for (index, call) in continuation.tool_calls.iter().enumerate() {
+            if decisions[index] == ToolDecision::ApprovalRequired {
+                let human_decision = resolved.remove(&call.id).ok_or(KernelError::Tool)?;
+                let current_policy = match (&self.policy, &self.tools) {
+                    (Some(policy), Some(_)) => policy.authorize(call).await?,
+                    _ => ToolDecision::ApprovalRequired,
+                };
+                decisions[index] = match current_policy {
+                    ToolDecision::Deny => ToolDecision::Deny,
+                    ToolDecision::Allow | ToolDecision::ApprovalRequired => human_decision,
+                };
+                self.emit_event(json!({
+                    "type": "tool.approval_resolved",
+                    "tool_call_id": call.id,
+                    "tool_name": call.name,
+                    "decision": decisions[index]
+                }))
+                .await?;
+            } else if decisions[index] == ToolDecision::Allow {
+                let current_policy = match (&self.policy, &self.tools) {
+                    (Some(policy), Some(_)) => policy.authorize(call).await?,
+                    _ => ToolDecision::Deny,
+                };
+                if current_policy != ToolDecision::Allow {
+                    return Err(KernelError::Tool);
+                }
+            }
+        }
+
+        let mut messages = continuation.messages;
+        let mut executed_tools = continuation.executed_tools;
+        let completed = self
+            .execute_tool_batch(
+                &mut messages,
+                &continuation.tool_calls,
+                &decisions,
+                token,
+                &mut executed_tools,
+            )
+            .await?;
+        if !completed {
+            return Ok(AgentRun {
+                status: RunStatus::Cancelled,
+                final_text: String::new(),
+                executed_tools,
+                pending_approvals: Vec::new(),
+                continuation: None,
+                messages,
+            });
+        }
+
+        self.run_agent_loop(
+            messages,
+            continuation.tool_definitions,
+            token,
+            continuation.turns_used,
+            continuation.max_turns,
+            executed_tools,
+        )
+        .await
+    }
+
+    async fn run_agent_loop(
+        &self,
+        mut messages: Vec<ChatMessage>,
+        tool_definitions: Vec<ToolDefinition>,
+        token: &CancellationToken,
+        turns_used: u8,
+        max_turns: u8,
+        mut executed_tools: usize,
+    ) -> Result<AgentRun, KernelError> {
+        for turn in turns_used..max_turns {
             if token.is_cancelled() {
                 self.emit_event(json!({"type": "run.cancelled"})).await?;
                 return Ok(AgentRun {
@@ -70,6 +185,8 @@ impl Runtime {
                     final_text: String::new(),
                     executed_tools,
                     pending_approvals: Vec::new(),
+                    continuation: None,
+                    messages,
                 });
             }
 
@@ -79,11 +196,15 @@ impl Runtime {
 
             if response.tool_calls.is_empty() {
                 self.emit_event(json!({"type": "run.succeeded"})).await?;
+                let final_text = response.content;
+                messages.push(ChatMessage::assistant(final_text.clone()));
                 return Ok(AgentRun {
                     status: RunStatus::Succeeded,
-                    final_text: response.content,
+                    final_text,
                     executed_tools,
                     pending_approvals: Vec::new(),
+                    continuation: None,
+                    messages,
                 });
             }
 
@@ -104,76 +225,55 @@ impl Runtime {
             }
 
             if !pending_approvals.is_empty() {
+                if turn + 1 >= max_turns {
+                    self.emit_event(json!({"type": "run.turn_limit_reached"}))
+                        .await?;
+                    return Ok(AgentRun {
+                        status: RunStatus::Failed,
+                        final_text: "The agent reached its turn limit before the pending approval could be resumed.".to_string(),
+                        executed_tools,
+                        pending_approvals: Vec::new(),
+                        continuation: None,
+                        messages,
+                    });
+                }
                 transition(RunStatus::Running, "wait_approval")?;
                 return Ok(AgentRun {
                     status: RunStatus::WaitingApproval,
                     final_text: String::new(),
                     executed_tools,
                     pending_approvals,
+                    messages: messages.clone(),
+                    continuation: Some(AgentContinuation {
+                        messages,
+                        tool_definitions,
+                        tool_calls: response.tool_calls,
+                        tool_decisions: decisions,
+                        turns_used: turn + 1,
+                        max_turns,
+                        executed_tools,
+                    }),
                 });
             }
 
-            for (call, decision) in response.tool_calls.iter().zip(decisions) {
-                if token.is_cancelled() {
-                    self.emit_event(json!({"type": "run.cancelled"})).await?;
-                    return Ok(AgentRun {
-                        status: RunStatus::Cancelled,
-                        final_text: String::new(),
-                        executed_tools,
-                        pending_approvals: Vec::new(),
-                    });
-                }
-
-                match decision {
-                    ToolDecision::Allow => {
-                        let Some(invoker) = &self.tools else {
-                            self.emit_approval_required(call).await?;
-                            return Ok(AgentRun {
-                                status: RunStatus::WaitingApproval,
-                                final_text: String::new(),
-                                executed_tools,
-                                pending_approvals: vec![call.id.clone()],
-                            });
-                        };
-
-                        self.emit_event(json!({
-                            "type": "tool.started",
-                            "tool_call_id": call.id,
-                            "tool_name": call.name
-                        }))
-                        .await?;
-
-                        let output = invoker.invoke(&call.name, &call.arguments).await?;
-                        executed_tools += 1;
-                        self.emit_event(json!({
-                            "type": "tool.succeeded",
-                            "tool_call_id": call.id,
-                            "tool_name": call.name
-                        }))
-                        .await?;
-                        messages.push(ChatMessage::tool_result(
-                            call.id.clone(),
-                            call.name.clone(),
-                            output,
-                        ));
-                    }
-                    ToolDecision::Deny => {
-                        self.emit_event(json!({
-                            "type": "tool.denied",
-                            "tool_call_id": call.id,
-                            "tool_name": call.name
-                        }))
-                        .await?;
-                        messages.push(ChatMessage::tool_result(
-                            call.id.clone(),
-                            call.name.clone(),
-                            "Tool call denied by policy.",
-                        ));
-                    }
-                    ToolDecision::ApprovalRequired => {
-                        unreachable!("approvals are handled before invocation")
-                    }
-                }
+            let completed = self
+                .execute_tool_batch(
+                    &mut messages,
+                    &response.tool_calls,
+                    &decisions,
+                    token,
+                    &mut executed_tools,
+                )
+                .await?;
+            if !completed {
+                return Ok(AgentRun {
+                    status: RunStatus::Cancelled,
+                    final_text: String::new(),
+                    executed_tools,
+                    pending_approvals: Vec::new(),
+                    continuation: None,
+                    messages,
+                });
             }
         }
 
@@ -184,7 +284,71 @@ impl Runtime {
             final_text: "The agent reached its configured turn limit.".to_string(),
             executed_tools,
             pending_approvals: Vec::new(),
+            continuation: None,
+            messages,
         })
+    }
+
+    async fn execute_tool_batch(
+        &self,
+        messages: &mut Vec<ChatMessage>,
+        calls: &[ToolCall],
+        decisions: &[ToolDecision],
+        token: &CancellationToken,
+        executed_tools: &mut usize,
+    ) -> Result<bool, KernelError> {
+        if calls.len() != decisions.len() {
+            return Err(KernelError::Tool);
+        }
+        for (call, decision) in calls.iter().zip(decisions) {
+            if token.is_cancelled() {
+                self.emit_event(json!({"type": "run.cancelled"})).await?;
+                return Ok(false);
+            }
+
+            match decision {
+                ToolDecision::Allow => {
+                    let Some(invoker) = &self.tools else {
+                        return Err(KernelError::Tool);
+                    };
+                    self.emit_event(json!({
+                        "type": "tool.started",
+                        "tool_call_id": call.id,
+                        "tool_name": call.name
+                    }))
+                    .await?;
+
+                    let output = invoker.invoke(&call.name, &call.arguments).await?;
+                    *executed_tools += 1;
+                    self.emit_event(json!({
+                        "type": "tool.succeeded",
+                        "tool_call_id": call.id,
+                        "tool_name": call.name
+                    }))
+                    .await?;
+                    messages.push(ChatMessage::tool_result(
+                        call.id.clone(),
+                        call.name.clone(),
+                        output,
+                    ));
+                }
+                ToolDecision::Deny => {
+                    self.emit_event(json!({
+                        "type": "tool.denied",
+                        "tool_call_id": call.id,
+                        "tool_name": call.name
+                    }))
+                    .await?;
+                    messages.push(ChatMessage::tool_result(
+                        call.id.clone(),
+                        call.name.clone(),
+                        "Tool call denied by policy.",
+                    ));
+                }
+                ToolDecision::ApprovalRequired => return Err(KernelError::Tool),
+            }
+        }
+        Ok(true)
     }
 
     async fn authorize_tool_batch(
@@ -473,6 +637,119 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn approval_checkpoint_resumes_once_and_returns_updated_transcript() {
+        let gateway = Arc::new(FakeGateway::new(vec![read_file_call(), final_response()]));
+        let sink = Arc::new(RecordingSink::default());
+        let tools = Arc::new(FakeTools::new());
+        let policy = Arc::new(FixedPolicy(ToolDecision::ApprovalRequired));
+        let runtime = Runtime::with_tools(gateway, sink, tools.clone(), policy);
+
+        let waiting = runtime
+            .run_agent(
+                vec![ChatMessage::user("Summarize README")],
+                vec![read_file_definition()],
+                &CancellationToken::new(),
+                4,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(waiting.status, RunStatus::WaitingApproval);
+        let checkpoint = waiting
+            .continuation
+            .expect("waiting run must carry a checkpoint");
+        let serialized = serde_json::to_string(&checkpoint).unwrap();
+        let restored: AgentContinuation = serde_json::from_str(&serialized).unwrap();
+
+        let resumed = runtime
+            .resume_agent(
+                restored,
+                vec![("call_read_1".to_string(), ToolDecision::Allow)],
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resumed.status, RunStatus::Succeeded);
+        assert_eq!(resumed.executed_tools, 1);
+        assert_eq!(tools.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            resumed
+                .messages
+                .last()
+                .map(|message| message.content.as_str()),
+            Some("The project readme describes RockCode.")
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_deny_on_resume_overrides_human_approval() {
+        let gateway = Arc::new(FakeGateway::new(vec![read_file_call(), final_response()]));
+        let sink = Arc::new(RecordingSink::default());
+        let tools = Arc::new(FakeTools::new());
+        let policy = Arc::new(SequencePolicy(Mutex::new(VecDeque::from([
+            ToolDecision::ApprovalRequired,
+            ToolDecision::Deny,
+        ]))));
+        let runtime = Runtime::with_tools(gateway, sink, tools.clone(), policy);
+
+        let waiting = runtime
+            .run_agent(
+                vec![ChatMessage::user("Read README")],
+                vec![read_file_definition()],
+                &CancellationToken::new(),
+                4,
+            )
+            .await
+            .unwrap();
+        let checkpoint = waiting.continuation.expect("waiting checkpoint expected");
+
+        let resumed = runtime
+            .resume_agent(
+                checkpoint,
+                vec![("call_read_1".to_string(), ToolDecision::Allow)],
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resumed.status, RunStatus::Succeeded);
+        assert_eq!(resumed.executed_tools, 0);
+        assert_eq!(tools.calls.load(Ordering::SeqCst), 0);
+        assert!(resumed
+            .messages
+            .iter()
+            .any(|message| message.content == "Tool call denied by policy."));
+    }
+
+    #[tokio::test]
+    async fn approval_resume_requires_a_complete_exact_resolution_set() {
+        let gateway = Arc::new(FakeGateway::new(vec![read_file_call()]));
+        let sink = Arc::new(RecordingSink::default());
+        let tools = Arc::new(FakeTools::new());
+        let policy = Arc::new(FixedPolicy(ToolDecision::ApprovalRequired));
+        let runtime = Runtime::with_tools(gateway, sink, tools, policy);
+
+        let waiting = runtime
+            .run_agent(
+                vec![ChatMessage::user("Read README")],
+                vec![read_file_definition()],
+                &CancellationToken::new(),
+                4,
+            )
+            .await
+            .unwrap();
+        let checkpoint = waiting.continuation.unwrap();
+
+        assert!(matches!(
+            runtime
+                .resume_agent(checkpoint, Vec::new(), &CancellationToken::new())
+                .await,
+            Err(KernelError::Tool)
+        ));
     }
 
     #[tokio::test]
