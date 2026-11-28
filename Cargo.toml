@@ -48,6 +48,5 @@ tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.5", features = ["trace"] }
 jsonschema = "0.18"
 async-trait = "0.1"
-chrono = { version = "0.4", features = ["serde"] }
 reqwest = { version = "0.12", features = ["json", "rustls-tls-native-roots"], default-features = false }
 url = "=2.5.9"
