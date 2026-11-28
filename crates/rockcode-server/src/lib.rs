@@ -108,12 +108,7 @@ async fn capabilities() -> Json<CapabilitiesResp> {
     })
 }
 
-pub fn app() -> Router {
-    let token = std::env::var("ROCKCODE_API_TOKEN").unwrap_or_default();
-    app_with_token(token)
-}
-
-pub fn app_with_token(token: impl Into<String>) -> Router {
+pub fn routes() -> Router {
     let endpoints = Router::new()
         .route("/health/live", get(health_live))
         .route("/health/ready", get(health_ready))
@@ -122,10 +117,22 @@ pub fn app_with_token(token: impl Into<String>) -> Router {
     Router::new()
         .merge(endpoints.clone())
         .nest("/v1", endpoints)
-        .layer(middleware::from_fn_with_state(
-            Arc::<str>::from(token.into()),
-            auth_middleware,
-        ))
+}
+
+pub fn protect_router(router: Router, token: impl Into<String>) -> Router {
+    router.layer(middleware::from_fn_with_state(
+        Arc::<str>::from(token.into()),
+        auth_middleware,
+    ))
+}
+
+pub fn app() -> Router {
+    let token = std::env::var("ROCKCODE_API_TOKEN").unwrap_or_default();
+    app_with_token(token)
+}
+
+pub fn app_with_token(token: impl Into<String>) -> Router {
+    protect_router(routes(), token)
 }
 
 #[cfg(test)]
