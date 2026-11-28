@@ -2181,7 +2181,10 @@ mod tests {
         let interrupted_run = store.create_run(&interrupted_session.session_id).unwrap();
 
         assert_eq!(store.recover_interrupted_runs().unwrap(), 3);
-        assert_eq!(store.get_run(&ready_run.run_id).unwrap().status, "waiting_approval");
+        assert_eq!(
+            store.get_run(&ready_run.run_id).unwrap().status,
+            "waiting_approval"
+        );
         assert_eq!(
             store.get_session(&ready_session.session_id).unwrap().status,
             "waiting_approval"
