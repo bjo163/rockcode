@@ -393,13 +393,18 @@ impl SessionStore {
         expires_at: Option<&str>,
     ) -> Result<ApprovalRecord, StorageError> {
         validate_non_empty(tool_call_id, 128, "tool_call_id")?;
-        if let Some(expires_at) = expires_at {
-            let expiry = chrono::DateTime::parse_from_rfc3339(expires_at)
-                .map_err(|_| StorageError::InvalidInput("expires_at must be RFC3339"))?;
-            if expiry <= Utc::now() {
-                return Err(StorageError::InvalidInput("expires_at must be in the future"));
-            }
-        }
+        let normalized_expiry = expires_at
+            .map(|value| {
+                let expiry = chrono::DateTime::parse_from_rfc3339(value)
+                    .map_err(|_| StorageError::InvalidInput("expires_at must be RFC3339"))?;
+                if expiry <= Utc::now() {
+                    return Err(StorageError::InvalidInput("expires_at must be in the future"));
+                }
+                Ok(expiry
+                    .with_timezone(&Utc)
+                    .to_rfc3339_opts(SecondsFormat::Millis, true))
+            })
+            .transpose()?;
         validate_approval_request(&request)?;
         let approval_id = new_id("apr");
         let requested_at = timestamp();
@@ -440,7 +445,9 @@ impl SessionStore {
         request_object.insert("requested_at".to_string(), Value::String(requested_at.clone()));
         request_object.insert(
             "expires_at".to_string(),
-            expires_at.map_or(Value::Null, |value| Value::String(value.to_string())),
+            normalized_expiry
+                .as_ref()
+                .map_or(Value::Null, |value| Value::String(value.clone())),
         );
         request_object.entry("allowed_decisions".to_string()).or_insert_with(|| {
             serde_json::json!(["approve_once", "deny"])
@@ -459,7 +466,7 @@ impl SessionStore {
                 tool_call_id,
                 request_json,
                 requested_at,
-                expires_at
+                normalized_expiry
             ],
         )?;
         transaction.execute(
