@@ -78,4 +78,27 @@ fn arch_boundary_allowlist() {
         vec!["rockcode-providers", "rockcode-sdk"],
         "reqwest must stay at provider and SDK transport boundaries"
     );
+
+    // SQLite is the local persistence adapter and must not leak into the kernel,
+    // providers, tools or transport crates.
+    let mut rusqlite_owners: Vec<&str> = packages
+        .iter()
+        .filter_map(|package| {
+            let dependencies = package["dependencies"].as_array()?;
+            let uses_rusqlite = dependencies
+                .iter()
+                .any(|dependency| dependency["name"].as_str() == Some("rusqlite"));
+            if uses_rusqlite {
+                package["name"].as_str()
+            } else {
+                None
+            }
+        })
+        .collect();
+    rusqlite_owners.sort_unstable();
+    assert_eq!(
+        rusqlite_owners,
+        vec!["rockcode-storage"],
+        "rusqlite must remain isolated to rockcode-storage"
+    );
 }
