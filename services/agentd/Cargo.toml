@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "agentd"
 version.workspace = true
 edition.workspace = true
@@ -12,7 +12,15 @@ path = "src/main.rs"
 [dependencies]
 rockcode-server = { path = "../../crates/rockcode-server" }
 rockcode-runtime = { path = "../../crates/rockcode-runtime" }
-tokio = { workspace = true }
+rockcode-providers = { path = "../../crates/rockcode-providers" }
+rockcode-tools = { path = "../../crates/rockcode-tools" }
+rockcode-policy = { path = "../../crates/rockcode-policy" }
+rockcode-kernel = { path = "../../crates/rockcode-kernel" }
+rockcode-protocol = { path = "../../crates/rockcode-protocol" }
 axum = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+uuid = { workspace = true }
+async-trait = { workspace = true }

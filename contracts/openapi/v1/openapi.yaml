@@ -82,6 +82,38 @@ paths:
                 $ref: '#/components/schemas/Capabilities'
         default:
           $ref: '#/components/responses/Error'
+  /agent/execute:
+    post:
+      operationId: executeLocalAgent
+      summary: Execute one bounded local coding-agent request
+      description: >
+        Experimental synchronous local execution endpoint. It uses only the configured
+        workspace and read-only file/list tools. This operation is not a durable session,
+        approval-resume, or streaming API.
+      tags: [Sessions]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentExecuteRequest'
+      responses:
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '200':
+          description: Agent execution result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentExecuteResponse'
+        '502':
+          $ref: '#/components/responses/UpstreamError'
+        '504':
+          $ref: '#/components/responses/DeadlineExceeded'
+        default:
+          $ref: '#/components/responses/Error'
   /models:
     get:
       operationId: listModels
@@ -728,6 +760,42 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+    InvalidRequest:
+      description: The request body or prompt is invalid.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: invalid_request
+              message: The request is invalid.
+              retryable: false
+              request_id: req_example_000000000000
+    UpstreamError:
+      description: The configured model provider or agent runtime failed.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: upstream_error
+              message: Agent execution failed.
+              retryable: true
+              request_id: req_example_000000000000
+    DeadlineExceeded:
+      description: The synchronous agent request exceeded its time limit.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: deadline_exceeded
+              message: Agent execution exceeded its time limit.
+              retryable: true
+              request_id: req_example_000000000000
     Unauthorized:
       description: Missing or invalid credentials.
       content:
@@ -863,6 +931,9 @@ components:
         4xx operations, so a new code cannot appear without entering this enum.
       enum:
         - unauthenticated
+        - invalid_request
+        - upstream_error
+        - deadline_exceeded
         - forbidden
         - capability_denied
         - not_found
@@ -1020,6 +1091,29 @@ components:
               media_type: { type: string }
         mode: { type: string, enum: [build, plan, review] }
         client_message_id: { type: string }
+    AgentExecuteRequest:
+      type: object
+      required: [prompt]
+      additionalProperties: false
+      properties:
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 20000
+          description: User prompt to execute against the configured local workspace.
+    AgentExecuteResponse:
+      type: object
+      required: [status, final_text, executed_tools, pending_approvals]
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum: [succeeded, failed, cancelled, waiting_approval]
+        final_text: { type: string }
+        executed_tools: { type: integer, minimum: 0 }
+        pending_approvals:
+          type: array
+          items: { type: string }
     RunReceipt:
       type: object
       required: [run_id, session_id, status, accepted_at]

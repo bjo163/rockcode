@@ -96,24 +96,26 @@ async fn capabilities() -> Json<CapabilitiesResp> {
         minimum_client_version: "0.1.0".to_string(),
         protocol_versions: vec!["v1".to_string()],
         event_schema_versions: vec![1],
-        features: vec!["health".to_string(), "capabilities".to_string()],
+        features: vec![
+            "health".to_string(),
+            "capabilities".to_string(),
+            "agent.execute".to_string(),
+            "workspace.read_file".to_string(),
+            "workspace.list_files".to_string(),
+        ],
         executors: vec![ExecutorCapability {
             kind: "local".to_string(),
-            available: false,
+            available: true,
             limitations: vec![
-                "Workspace execution is not enabled in this build.".to_string(),
-                "No filesystem or shell tools are exposed by the server yet.".to_string(),
+                "Only bounded read-only workspace tools are exposed.".to_string(),
+                "Workspace writes, terminal execution and Git mutations are disabled.".to_string(),
+                "The synchronous execute endpoint is not a durable session API.".to_string(),
             ],
         }],
     })
 }
 
-pub fn app() -> Router {
-    let token = std::env::var("ROCKCODE_API_TOKEN").unwrap_or_default();
-    app_with_token(token)
-}
-
-pub fn app_with_token(token: impl Into<String>) -> Router {
+pub fn routes() -> Router {
     let endpoints = Router::new()
         .route("/health/live", get(health_live))
         .route("/health/ready", get(health_ready))
@@ -122,10 +124,22 @@ pub fn app_with_token(token: impl Into<String>) -> Router {
     Router::new()
         .merge(endpoints.clone())
         .nest("/v1", endpoints)
-        .layer(middleware::from_fn_with_state(
-            Arc::<str>::from(token.into()),
-            auth_middleware,
-        ))
+}
+
+pub fn protect_router(router: Router, token: impl Into<String>) -> Router {
+    router.layer(middleware::from_fn_with_state(
+        Arc::<str>::from(token.into()),
+        auth_middleware,
+    ))
+}
+
+pub fn app() -> Router {
+    let token = std::env::var("ROCKCODE_API_TOKEN").unwrap_or_default();
+    app_with_token(token)
+}
+
+pub fn app_with_token(token: impl Into<String>) -> Router {
+    protect_router(routes(), token)
 }
 
 #[cfg(test)]
@@ -157,5 +171,38 @@ mod tests {
         assert!(constant_time_eq(b"same-length", b"same-length"));
         assert!(!constant_time_eq(b"same-length", b"same-leng th"));
         assert!(!constant_time_eq(b"short", b"longer"));
+    }
+
+    #[tokio::test]
+    async fn protect_router_authenticates_routes_added_by_the_agent_host() {
+        use axum::{body::Body, http::Request, routing::get};
+        use tower::ServiceExt;
+
+        let private_routes = Router::new().route("/v1/private", get(|| async { "ok" }));
+        let app = protect_router(private_routes, TEST_TOKEN);
+
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/private")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let allowed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/private")
+                    .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
     }
 }

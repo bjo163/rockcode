@@ -6,7 +6,6 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-rockcode-domain = { path = "../rockcode-domain" }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

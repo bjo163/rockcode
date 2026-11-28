@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "rockcode-policy"
 version.workspace = true
 edition.workspace = true
@@ -6,4 +6,8 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
+rockcode-kernel = { path = "../rockcode-kernel" }
 
+[dev-dependencies]
+tokio = { workspace = true }
