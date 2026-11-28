@@ -220,10 +220,7 @@ impl SessionStore {
         self.connection.lock().map_err(|_| StorageError::Poisoned)
     }
 
-    pub fn get_or_create_workspace_id(
-        &self,
-        workspace_root: &str,
-    ) -> Result<String, StorageError> {
+    pub fn get_or_create_workspace_id(&self, workspace_root: &str) -> Result<String, StorageError> {
         validate_non_empty(workspace_root, 4_096, "workspace_root")?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -254,9 +251,11 @@ impl SessionStore {
                 )?;
                 id
             }
-            (None, Some(_)) => return Err(StorageError::InvalidInput(
-                "workspace metadata is incomplete",
-            )),
+            (None, Some(_)) => {
+                return Err(StorageError::InvalidInput(
+                    "workspace metadata is incomplete",
+                ))
+            }
             (None, None) => {
                 let id = new_id("wsp");
                 let now = timestamp();
