@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 const MAX_REPLAY_LIMIT: usize = 1_000;
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
+const CHECKPOINT_MIGRATION: &str = include_str!("../migrations/0002_runtime_checkpoints.sql");
+const SESSION_CONTEXT_MIGRATION: &str = include_str!("../migrations/0003_session_context.sql");
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -116,6 +118,13 @@ pub struct NewEvent {
     pub payload: Value,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NewApproval {
+    pub tool_call_id: String,
+    pub request: Value,
+    pub expires_at: Option<String>,
+}
+
 pub struct SessionStore {
     connection: Mutex<Connection>,
 }
@@ -161,7 +170,7 @@ impl SessionStore {
             [],
             |row| row.get(0),
         )?;
-        if current > 1 {
+        if current > 3 {
             return Err(StorageError::UnsupportedSchema(current));
         }
         if current < 1 {
@@ -174,11 +183,210 @@ impl SessionStore {
             )?;
             transaction.commit()?;
         }
+        let applied: i64 = connection.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )?;
+        if applied < 2 {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(CHECKPOINT_MIGRATION)?;
+            transaction.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                params![2_i64, "runtime_checkpoint_and_local_metadata", timestamp()],
+            )?;
+            transaction.commit()?;
+        }
+        let applied: i64 = connection.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )?;
+        if applied < 3 {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(SESSION_CONTEXT_MIGRATION)?;
+            transaction.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                params![3_i64, "durable_session_message_context", timestamp()],
+            )?;
+            transaction.commit()?;
+        }
         Ok(())
     }
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
         self.connection.lock().map_err(|_| StorageError::Poisoned)
+    }
+
+    pub fn get_or_create_workspace_id(&self, workspace_root: &str) -> Result<String, StorageError> {
+        validate_non_empty(workspace_root, 4_096, "workspace_root")?;
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing_id: Option<String> = transaction
+            .query_row(
+                "SELECT value FROM app_metadata WHERE key = 'default_workspace_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let existing_root: Option<String> = transaction
+            .query_row(
+                "SELECT value FROM app_metadata WHERE key = 'default_workspace_root'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let workspace_id = match (existing_id, existing_root) {
+            (Some(id), Some(root)) if root == workspace_root => id,
+            (Some(_), Some(_)) => return Err(StorageError::Conflict),
+            (Some(id), None) => {
+                transaction.execute(
+                    "INSERT INTO app_metadata (key, value, updated_at)
+                     VALUES ('default_workspace_root', ?1, ?2)",
+                    params![workspace_root, timestamp()],
+                )?;
+                id
+            }
+            (None, Some(_)) => {
+                return Err(StorageError::InvalidInput(
+                    "workspace metadata is incomplete",
+                ))
+            }
+            (None, None) => {
+                let id = new_id("wsp");
+                let now = timestamp();
+                transaction.execute(
+                    "INSERT INTO app_metadata (key, value, updated_at)
+                     VALUES ('default_workspace_id', ?1, ?2)",
+                    params![id, now],
+                )?;
+                transaction.execute(
+                    "INSERT INTO app_metadata (key, value, updated_at)
+                     VALUES ('default_workspace_root', ?1, ?2)",
+                    params![workspace_root, now],
+                )?;
+                id
+            }
+        };
+
+        transaction.commit()?;
+        Ok(workspace_id)
+    }
+
+    pub fn load_session_context(&self, session_id: &str) -> Result<Value, StorageError> {
+        let connection = self.connection()?;
+        let context: String = connection
+            .query_row(
+                "SELECT context_json FROM sessions WHERE session_id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StorageError::NotFound)?;
+        let value: Value = serde_json::from_str(&context)?;
+        if !value.is_array() {
+            return Err(StorageError::InvalidInput(
+                "stored session context is invalid",
+            ));
+        }
+        Ok(value)
+    }
+
+    pub fn append_session_message(
+        &self,
+        session_id: &str,
+        message: &Value,
+    ) -> Result<(), StorageError> {
+        if !message.is_object() {
+            return Err(StorageError::InvalidInput(
+                "session message must be a JSON object",
+            ));
+        }
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let context: String = transaction
+            .query_row(
+                "SELECT context_json FROM sessions WHERE session_id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StorageError::NotFound)?;
+        let mut messages: Value = serde_json::from_str(&context)?;
+        let array = messages.as_array_mut().ok_or(StorageError::InvalidInput(
+            "stored session context is invalid",
+        ))?;
+        array.push(message.clone());
+        let serialized = serde_json::to_string(&messages)?;
+        if serialized.len() > 4 * 1024 * 1024 {
+            return Err(StorageError::InvalidInput("session context exceeds 4 MiB"));
+        }
+        let now = timestamp();
+        transaction.execute(
+            "UPDATE sessions SET context_json = ?2, version = version + 1, updated_at = ?3
+             WHERE session_id = ?1",
+            params![session_id, serialized, now],
+        )?;
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        append_session_event_tx(
+            &transaction,
+            session_id,
+            NewEvent {
+                event_type: "message.created".to_string(),
+                correlation_id: new_id("corr"),
+                causation_id: None,
+                payload: serde_json::json!({"role": role}),
+            },
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn replace_session_context(
+        &self,
+        session_id: &str,
+        messages: &Value,
+    ) -> Result<(), StorageError> {
+        if !messages.is_array() {
+            return Err(StorageError::InvalidInput(
+                "session context must be a JSON array",
+            ));
+        }
+        let serialized = serde_json::to_string(messages)?;
+        if serialized.len() > 4 * 1024 * 1024 {
+            return Err(StorageError::InvalidInput("session context exceeds 4 MiB"));
+        }
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = timestamp();
+        let changed = transaction.execute(
+            "UPDATE sessions
+             SET context_json = ?2, version = version + 1, updated_at = ?3
+             WHERE session_id = ?1",
+            params![session_id, serialized, now],
+        )?;
+        if changed != 1 {
+            return Err(StorageError::NotFound);
+        }
+        append_session_event_tx(
+            &transaction,
+            session_id,
+            NewEvent {
+                event_type: "session.context_updated".to_string(),
+                correlation_id: new_id("corr"),
+                causation_id: None,
+                payload: serde_json::json!({"message_count": messages.as_array().map_or(0, Vec::len)}),
+            },
+        )?;
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn create_session(
@@ -224,6 +432,36 @@ impl SessionStore {
         let session = read_session(&transaction, &session_id)?;
         transaction.commit()?;
         Ok(session)
+    }
+
+    pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionRecord>, StorageError> {
+        let limit = limit.clamp(1, 100) as i64;
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT session_id, workspace_id, title, status, owner_id, created_at,
+                    updated_at, current_run_id, version, last_event_seq, archived_at
+             FROM sessions ORDER BY updated_at DESC, session_id ASC LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], |row| {
+            Ok(SessionRecord {
+                session_id: row.get(0)?,
+                workspace_id: row.get(1)?,
+                title: row.get(2)?,
+                status: row.get(3)?,
+                owner_id: row.get(4)?,
+                created_at: row.get(5)?,
+                updated_at: row.get(6)?,
+                current_run_id: row.get(7)?,
+                version: row.get(8)?,
+                last_event_seq: row.get(9)?,
+                archived_at: row.get(10)?,
+            })
+        })?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            sessions.push(row?);
+        }
+        Ok(sessions)
     }
 
     pub fn get_session(&self, session_id: &str) -> Result<SessionRecord, StorageError> {
@@ -282,12 +520,35 @@ impl SessionStore {
         run_id: &str,
         terminal_status: &str,
     ) -> Result<RunRecord, StorageError> {
+        self.finish_run_with_context(run_id, terminal_status, None)
+    }
+
+    pub fn finish_run_with_context(
+        &self,
+        run_id: &str,
+        terminal_status: &str,
+        context: Option<&Value>,
+    ) -> Result<RunRecord, StorageError> {
         let session_status = match terminal_status {
             "completed" => "completed",
             "failed" => "failed",
             "cancelled" => "cancelled",
             _ => return Err(StorageError::InvalidInput("invalid terminal run status")),
         };
+        let serialized_context = context
+            .map(|value| {
+                if !value.is_array() {
+                    return Err(StorageError::InvalidInput(
+                        "session context must be a JSON array",
+                    ));
+                }
+                let serialized = serde_json::to_string(value)?;
+                if serialized.len() > 4 * 1024 * 1024 {
+                    return Err(StorageError::InvalidInput("session context exceeds 4 MiB"));
+                }
+                Ok(serialized)
+            })
+            .transpose()?;
         let event_type = format!("run.{terminal_status}");
         let now = timestamp();
         let mut connection = self.connection()?;
@@ -306,10 +567,19 @@ impl SessionStore {
         let session_id = session_id.ok_or(StorageError::Conflict)?;
 
         transaction.execute(
-            "UPDATE runs SET status = ?2, updated_at = ?3, completed_at = ?3
+            "UPDATE runs
+             SET status = ?2, updated_at = ?3, completed_at = ?3,
+                 checkpoint_json = NULL, checkpoint_version = NULL, checkpoint_state = 'ready'
              WHERE run_id = ?1",
             params![run_id, terminal_status, now],
         )?;
+        if let Some(context_json) = serialized_context {
+            transaction.execute(
+                "UPDATE sessions SET context_json = ?2
+                 WHERE session_id = ?1",
+                params![session_id, context_json],
+            )?;
+        }
         transaction.execute(
             "UPDATE sessions
              SET current_run_id = NULL, status = ?2, version = version + 1, updated_at = ?3
@@ -622,6 +892,8 @@ impl SessionStore {
         }
         drop(statement);
 
+        let mut expired_count = 0;
+        let mut handled_runs = std::collections::HashSet::new();
         for (approval_id, session_id, run_id) in &expired {
             let changed = transaction.execute(
                 "UPDATE approvals SET status = 'expired'
@@ -631,6 +903,7 @@ impl SessionStore {
             if changed != 1 {
                 continue;
             }
+            expired_count += 1;
             append_session_event_tx(
                 &transaction,
                 session_id,
@@ -645,17 +918,55 @@ impl SessionStore {
                 },
             )?;
 
-            let remaining: i64 = transaction.query_row(
-                "SELECT COUNT(*) FROM approvals WHERE run_id = ?1 AND status = 'pending'",
-                [run_id],
-                |row| row.get(0),
+            if !handled_runs.insert(run_id.clone()) {
+                continue;
+            }
+
+            let mut pending_statement = transaction.prepare(
+                "SELECT approval_id FROM approvals
+                 WHERE run_id = ?1 AND status = 'pending'
+                 ORDER BY requested_at ASC",
             )?;
-            if remaining == 0 {
-                transaction.execute(
-                    "UPDATE runs SET status = 'failed', updated_at = ?2, completed_at = ?2
-                     WHERE run_id = ?1 AND status = 'waiting_approval'",
-                    params![run_id, now],
+            let pending_rows =
+                pending_statement.query_map([run_id], |row| row.get::<_, String>(0))?;
+            let mut pending_ids = Vec::new();
+            for row in pending_rows {
+                pending_ids.push(row?);
+            }
+            drop(pending_statement);
+
+            for pending_id in pending_ids {
+                let cancelled = transaction.execute(
+                    "UPDATE approvals SET status = 'cancelled'
+                     WHERE approval_id = ?1 AND status = 'pending'",
+                    [&pending_id],
                 )?;
+                if cancelled == 1 {
+                    append_session_event_tx(
+                        &transaction,
+                        session_id,
+                        NewEvent {
+                            event_type: "approval.cancelled".to_string(),
+                            correlation_id: new_id("corr"),
+                            causation_id: None,
+                            payload: serde_json::json!({
+                                "approval_id": pending_id,
+                                "run_id": run_id,
+                                "reason": "approval_batch_expired"
+                            }),
+                        },
+                    )?;
+                }
+            }
+
+            let failed = transaction.execute(
+                "UPDATE runs
+                 SET status = 'failed', updated_at = ?2, completed_at = ?2,
+                     checkpoint_json = NULL, checkpoint_version = NULL, checkpoint_state = 'ready'
+                 WHERE run_id = ?1 AND status = 'waiting_approval'",
+                params![run_id, now],
+            )?;
+            if failed == 1 {
                 transaction.execute(
                     "UPDATE sessions
                      SET current_run_id = NULL, status = 'failed',
@@ -680,7 +991,244 @@ impl SessionStore {
         }
 
         transaction.commit()?;
-        Ok(expired.len())
+        Ok(expired_count)
+    }
+
+    pub fn persist_waiting_state(
+        &self,
+        run_id: &str,
+        checkpoint: &Value,
+        approvals: Vec<NewApproval>,
+    ) -> Result<Vec<ApprovalRecord>, StorageError> {
+        if !checkpoint.is_object() {
+            return Err(StorageError::InvalidInput(
+                "runtime checkpoint must be a JSON object",
+            ));
+        }
+        let checkpoint_json = serde_json::to_string(checkpoint)?;
+        if checkpoint_json.len() > 2_000_000 {
+            return Err(StorageError::InvalidInput(
+                "runtime checkpoint exceeds 2 MiB",
+            ));
+        }
+        if approvals.is_empty() || approvals.len() > 32 {
+            return Err(StorageError::InvalidInput(
+                "waiting state must include 1 to 32 approvals",
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for approval in &approvals {
+            validate_non_empty(&approval.tool_call_id, 128, "tool_call_id")?;
+            if !seen.insert(approval.tool_call_id.clone()) {
+                return Err(StorageError::Conflict);
+            }
+            validate_approval_request(&approval.request)?;
+            if let Some(expires_at) = &approval.expires_at {
+                normalize_expiry(expires_at)?;
+            }
+        }
+
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String)> = transaction
+            .query_row(
+                "SELECT s.session_id, s.workspace_id, r.status
+                 FROM runs r INNER JOIN sessions s ON s.session_id = r.session_id
+                 WHERE r.run_id = ?1 AND s.current_run_id = r.run_id",
+                [run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let (session_id, workspace_id, run_status) = row.ok_or(StorageError::NotFound)?;
+        if !matches!(run_status.as_str(), "running" | "waiting_approval") {
+            return Err(StorageError::Conflict);
+        }
+
+        for approval in &approvals {
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM approvals WHERE run_id = ?1 AND tool_call_id = ?2)",
+                params![run_id, approval.tool_call_id],
+                |row| row.get(0),
+            )?;
+            if exists {
+                return Err(StorageError::Conflict);
+            }
+        }
+
+        let now = timestamp();
+        transaction.execute(
+            "UPDATE runs
+             SET status = 'waiting_approval', updated_at = ?2,
+                 checkpoint_json = ?3, checkpoint_version = 1, checkpoint_state = 'ready'
+             WHERE run_id = ?1",
+            params![run_id, now, checkpoint_json],
+        )?;
+        transaction.execute(
+            "UPDATE sessions
+             SET status = 'waiting_approval', version = version + 1, updated_at = ?2
+             WHERE session_id = ?1",
+            params![session_id, now],
+        )?;
+
+        let mut records = Vec::with_capacity(approvals.len());
+        for approval in approvals {
+            let approval_id = new_id("apr");
+            let normalized_expiry = approval
+                .expires_at
+                .as_deref()
+                .map(normalize_expiry)
+                .transpose()?;
+            let requested_at = timestamp();
+            let mut request = approval.request;
+            let object = request.as_object_mut().ok_or(StorageError::InvalidInput(
+                "approval request must be an object",
+            ))?;
+            object.insert(
+                "approval_id".to_string(),
+                Value::String(approval_id.clone()),
+            );
+            object.insert("session_id".to_string(), Value::String(session_id.clone()));
+            object.insert("run_id".to_string(), Value::String(run_id.to_string()));
+            object.insert(
+                "tool_call_id".to_string(),
+                Value::String(approval.tool_call_id.clone()),
+            );
+            object.insert(
+                "workspace_id".to_string(),
+                Value::String(workspace_id.clone()),
+            );
+            object.insert("status".to_string(), Value::String("pending".to_string()));
+            object.insert(
+                "requested_at".to_string(),
+                Value::String(requested_at.clone()),
+            );
+            object.insert(
+                "expires_at".to_string(),
+                normalized_expiry
+                    .as_ref()
+                    .map_or(Value::Null, |value| Value::String(value.clone())),
+            );
+            object
+                .entry("allowed_decisions".to_string())
+                .or_insert_with(|| serde_json::json!(["approve_once", "deny"]));
+            let request_json = serde_json::to_string(&request)?;
+
+            transaction.execute(
+                "INSERT INTO approvals (
+                    approval_id, session_id, run_id, tool_call_id, status,
+                    request_json, requested_at, expires_at
+                 ) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7)",
+                params![
+                    approval_id,
+                    session_id,
+                    run_id,
+                    approval.tool_call_id,
+                    request_json,
+                    requested_at,
+                    normalized_expiry
+                ],
+            )?;
+            append_session_event_tx(
+                &transaction,
+                &session_id,
+                NewEvent {
+                    event_type: "approval.requested".to_string(),
+                    correlation_id: new_id("corr"),
+                    causation_id: None,
+                    payload: serde_json::json!({
+                        "approval_id": approval_id,
+                        "run_id": run_id,
+                        "tool_call_id": approval.tool_call_id
+                    }),
+                },
+            )?;
+            records.push(read_approval(&transaction, &approval_id)?);
+        }
+
+        transaction.commit()?;
+        Ok(records)
+    }
+
+    pub fn claim_run_checkpoint(&self, run_id: &str) -> Result<Value, StorageError> {
+        let now = timestamp();
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session_id: Option<String> = transaction
+            .query_row(
+                "SELECT s.session_id FROM runs r
+                 INNER JOIN sessions s ON s.session_id = r.session_id
+                 WHERE r.run_id = ?1 AND s.current_run_id = r.run_id
+                   AND r.status IN ('running', 'waiting_approval')
+                   AND r.checkpoint_json IS NOT NULL
+                   AND r.checkpoint_state = 'ready'",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let session_id = session_id.ok_or(StorageError::Conflict)?;
+        let changed = transaction.execute(
+            "UPDATE runs
+             SET checkpoint_state = 'claimed', status = 'running', updated_at = ?2
+             WHERE run_id = ?1 AND checkpoint_state = 'ready'",
+            params![run_id, now],
+        )?;
+        if changed != 1 {
+            return Err(StorageError::Conflict);
+        }
+        transaction.execute(
+            "UPDATE sessions SET status = 'running', version = version + 1, updated_at = ?2
+             WHERE session_id = ?1 AND current_run_id = ?3",
+            params![session_id, now, run_id],
+        )?;
+        let checkpoint: String = transaction.query_row(
+            "SELECT checkpoint_json FROM runs WHERE run_id = ?1",
+            [run_id],
+            |row| row.get(0),
+        )?;
+        append_session_event_tx(
+            &transaction,
+            &session_id,
+            NewEvent {
+                event_type: "run.resume_started".to_string(),
+                correlation_id: new_id("corr"),
+                causation_id: None,
+                payload: serde_json::json!({"run_id": run_id}),
+            },
+        )?;
+        transaction.commit()?;
+        Ok(serde_json::from_str(&checkpoint)?)
+    }
+
+    pub fn load_run_checkpoint(&self, run_id: &str) -> Result<Value, StorageError> {
+        let connection = self.connection()?;
+        let checkpoint: Option<String> = connection
+            .query_row(
+                "SELECT checkpoint_json FROM runs WHERE run_id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StorageError::NotFound)?;
+        let checkpoint = checkpoint.ok_or(StorageError::NotFound)?;
+        Ok(serde_json::from_str(&checkpoint)?)
+    }
+
+    pub fn list_approvals_for_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<ApprovalRecord>, StorageError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT approval_id, session_id, run_id, tool_call_id, status, request_json,
+                    decision, actor_id, justification, requested_at, decided_at, expires_at
+             FROM approvals WHERE run_id = ?1 ORDER BY requested_at ASC",
+        )?;
+        let rows = statement.query_map([run_id], approval_from_row)?;
+        let mut approvals = Vec::new();
+        for row in rows {
+            approvals.push(row?);
+        }
+        Ok(approvals)
     }
 
     pub fn get_approval(&self, approval_id: &str) -> Result<ApprovalRecord, StorageError> {
@@ -705,6 +1253,94 @@ impl SessionStore {
             approvals.push(row?);
         }
         Ok(approvals)
+    }
+
+    pub fn recover_interrupted_runs(&self) -> Result<usize, StorageError> {
+        let now = timestamp();
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut statement = transaction.prepare(
+            "SELECT r.run_id, r.session_id, r.checkpoint_json, r.checkpoint_state
+             FROM runs r
+             INNER JOIN sessions s ON s.session_id = r.session_id
+             WHERE s.current_run_id = r.run_id
+               AND r.status IN ('queued', 'starting', 'running', 'cancelling')
+             ORDER BY r.created_at ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut interrupted = Vec::new();
+        for row in rows {
+            interrupted.push(row?);
+        }
+        drop(statement);
+
+        for (run_id, session_id, checkpoint, checkpoint_state) in &interrupted {
+            if checkpoint.is_some() && checkpoint_state == "ready" {
+                transaction.execute(
+                    "UPDATE runs SET status = 'waiting_approval', updated_at = ?2
+                     WHERE run_id = ?1",
+                    params![run_id, now],
+                )?;
+                transaction.execute(
+                    "UPDATE sessions
+                     SET status = 'waiting_approval', version = version + 1, updated_at = ?2
+                     WHERE session_id = ?1 AND current_run_id = ?3",
+                    params![session_id, now, run_id],
+                )?;
+                append_session_event_tx(
+                    &transaction,
+                    session_id,
+                    NewEvent {
+                        event_type: "run.recovered".to_string(),
+                        correlation_id: new_id("corr"),
+                        causation_id: None,
+                        payload: serde_json::json!({
+                            "run_id": run_id,
+                            "reason": "daemon_restart_checkpoint_available"
+                        }),
+                    },
+                )?;
+            } else {
+                transaction.execute(
+                    "UPDATE runs
+                     SET status = 'failed', updated_at = ?2, completed_at = ?2,
+                         checkpoint_json = NULL, checkpoint_version = NULL, checkpoint_state = 'ready'
+                     WHERE run_id = ?1",
+                    params![run_id, now],
+                )?;
+                transaction.execute(
+                    "UPDATE sessions
+                     SET current_run_id = NULL, status = 'failed',
+                         version = version + 1, updated_at = ?2
+                     WHERE session_id = ?1 AND current_run_id = ?3",
+                    params![session_id, now, run_id],
+                )?;
+                append_session_event_tx(
+                    &transaction,
+                    session_id,
+                    NewEvent {
+                        event_type: "run.failed".to_string(),
+                        correlation_id: new_id("corr"),
+                        causation_id: None,
+                        payload: serde_json::json!({
+                            "run_id": run_id,
+                            "reason": "daemon_restart_without_checkpoint"
+                        }),
+                    },
+                )?;
+            }
+        }
+
+        transaction.commit()?;
+        Ok(interrupted.len())
     }
 
     pub fn get_run(&self, run_id: &str) -> Result<RunRecord, StorageError> {
@@ -1053,6 +1689,22 @@ mod tests {
     }
 
     #[test]
+    fn default_workspace_identity_is_pinned_to_its_canonical_root() {
+        let store = store();
+        let first = store
+            .get_or_create_workspace_id("/srv/projects/rockcode")
+            .unwrap();
+        let same = store
+            .get_or_create_workspace_id("/srv/projects/rockcode")
+            .unwrap();
+        assert_eq!(first, same);
+        assert!(matches!(
+            store.get_or_create_workspace_id("/srv/projects/another-project"),
+            Err(StorageError::Conflict)
+        ));
+    }
+
+    #[test]
     fn creates_session_and_appends_first_durable_event() {
         let store = store();
         let session = store
@@ -1308,6 +1960,75 @@ mod tests {
     }
 
     #[test]
+    fn one_expired_approval_cancels_the_entire_pending_batch() {
+        let store = store();
+        let session = store
+            .create_session("wsp_0123456789abcdef", "Batch expiry", None)
+            .unwrap();
+        let run = store.create_run(&session.session_id).unwrap();
+        let request = serde_json::json!({
+            "title": "Review operation",
+            "exact_action": "Apply one operation",
+            "target": "workspace",
+            "risk": "high",
+            "capability": "process.exec",
+            "policy_revision": "policy-v1",
+            "executor": {
+                "executor_id": "exe_0123456789abcdef",
+                "kind": "local",
+                "display_name": "Local executor"
+            }
+        });
+        let approvals = store
+            .persist_waiting_state(
+                &run.run_id,
+                &serde_json::json!({"turns_used": 1}),
+                vec![
+                    NewApproval {
+                        tool_call_id: "call_expiring_1234567890".to_string(),
+                        request: request.clone(),
+                        expires_at: None,
+                    },
+                    NewApproval {
+                        tool_call_id: "call_pending_1234567890".to_string(),
+                        request,
+                        expires_at: None,
+                    },
+                ],
+            )
+            .unwrap();
+        {
+            let connection = store.connection().unwrap();
+            connection
+                .execute(
+                    "UPDATE approvals SET expires_at = ?2 WHERE approval_id = ?1",
+                    params![approvals[0].approval_id, "2000-01-01T00:00:00Z"],
+                )
+                .unwrap();
+        }
+
+        assert_eq!(store.expire_pending_approvals().unwrap(), 1);
+        let expired = store.get_approval(&approvals[0].approval_id).unwrap();
+        let cancelled = store.get_approval(&approvals[1].approval_id).unwrap();
+        assert_eq!(expired.status, "expired");
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(store.get_run(&run.run_id).unwrap().status, "failed");
+        assert_eq!(
+            store.get_session(&session.session_id).unwrap().status,
+            "failed"
+        );
+        assert!(matches!(
+            store.decide_approval(
+                &approvals[1].approval_id,
+                ApprovalDecision::ApproveOnce,
+                "local-user",
+                None
+            ),
+            Err(StorageError::Conflict)
+        ));
+    }
+
+    #[test]
     fn rejects_decisions_not_listed_in_the_approval_request() {
         let store = store();
         let session = store
@@ -1346,6 +2067,200 @@ mod tests {
             ),
             Err(StorageError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn session_context_survives_updates_and_is_replaced_atomically_on_finish() {
+        let store = store();
+        let session = store
+            .create_session("wsp_0123456789abcdef", "Conversation", None)
+            .unwrap();
+        store
+            .append_session_message(
+                &session.session_id,
+                &serde_json::json!({"role":"user","content":"Summarize this project"}),
+            )
+            .unwrap();
+
+        let context = store.load_session_context(&session.session_id).unwrap();
+        assert_eq!(context.as_array().unwrap().len(), 1);
+        assert_eq!(context[0]["role"], "user");
+
+        let run = store.create_run(&session.session_id).unwrap();
+        let updated_context = serde_json::json!([
+            {"role":"user","content":"Summarize this project"},
+            {"role":"assistant","content":"The project is a Rust coding agent."}
+        ]);
+        store
+            .finish_run_with_context(&run.run_id, "completed", Some(&updated_context))
+            .unwrap();
+
+        assert_eq!(
+            store.load_session_context(&session.session_id).unwrap(),
+            updated_context
+        );
+    }
+
+    #[test]
+    fn waiting_state_persists_checkpoint_and_approval_in_one_transaction() {
+        let store = store();
+        let session = store
+            .create_session("wsp_0123456789abcdef", "Checkpoint", None)
+            .unwrap();
+        let run = store.create_run(&session.session_id).unwrap();
+        let checkpoint = serde_json::json!({
+            "messages": [{"role":"user","content":"Make a change"}],
+            "turns_used": 1,
+            "max_turns": 8
+        });
+        let approvals = store
+            .persist_waiting_state(
+                &run.run_id,
+                &checkpoint,
+                vec![NewApproval {
+                    tool_call_id: "call_write_1234567890".to_string(),
+                    request: serde_json::json!({
+                        "title": "Apply workspace patch",
+                        "exact_action": "Write one file after reviewing the patch",
+                        "target": "src/main.rs",
+                        "risk": "medium",
+                        "capability": "workspace.write",
+                        "policy_revision": "local-v1",
+                        "executor": {
+                            "executor_id": "exe_local_rockcode_agentd01",
+                            "kind": "local",
+                            "display_name": "Local workspace"
+                        }
+                    }),
+                    expires_at: None,
+                }],
+            )
+            .unwrap();
+
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(
+            store.get_session(&session.session_id).unwrap().status,
+            "waiting_approval"
+        );
+        assert_eq!(
+            store.get_run(&run.run_id).unwrap().status,
+            "waiting_approval"
+        );
+        assert_eq!(store.load_run_checkpoint(&run.run_id).unwrap(), checkpoint);
+        assert_eq!(
+            store
+                .list_pending_approvals(&session.session_id)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let events = store.replay_events(&session.session_id, 0, 20).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.event_type == "approval.requested"));
+    }
+
+    #[test]
+    fn startup_recovery_preserves_ready_checkpoints_but_never_replays_claimed_runs() {
+        let store = store();
+        let ready_session = store
+            .create_session("wsp_0123456789abcdef", "Ready checkpoint", None)
+            .unwrap();
+        let ready_run = store.create_run(&ready_session.session_id).unwrap();
+        let request = serde_json::json!({
+            "title": "Review action",
+            "exact_action": "Apply approved action",
+            "target": "workspace",
+            "risk": "medium",
+            "capability": "workspace.write",
+            "policy_revision": "local-v1",
+            "executor": {
+                "executor_id": "exe_local_rockcode_agentd01",
+                "kind": "local",
+                "display_name": "Local workspace"
+            }
+        });
+        store
+            .persist_waiting_state(
+                &ready_run.run_id,
+                &serde_json::json!({"turns_used":1,"messages":[]}),
+                vec![NewApproval {
+                    tool_call_id: "call_ready_1234567890".to_string(),
+                    request: request.clone(),
+                    expires_at: None,
+                }],
+            )
+            .unwrap();
+        store
+            .decide_approval(
+                &store.list_approvals_for_run(&ready_run.run_id).unwrap()[0].approval_id,
+                ApprovalDecision::ApproveOnce,
+                "local-user",
+                None,
+            )
+            .unwrap();
+
+        let claimed_session = store
+            .create_session("wsp_0123456789abcdef", "Claimed checkpoint", None)
+            .unwrap();
+        let claimed_run = store.create_run(&claimed_session.session_id).unwrap();
+        store
+            .persist_waiting_state(
+                &claimed_run.run_id,
+                &serde_json::json!({"turns_used":1,"messages":[]}),
+                vec![NewApproval {
+                    tool_call_id: "call_claimed_1234567890".to_string(),
+                    request,
+                    expires_at: None,
+                }],
+            )
+            .unwrap();
+        let first_claim = store.claim_run_checkpoint(&claimed_run.run_id).unwrap();
+        assert_eq!(first_claim["turns_used"], 1);
+        assert!(matches!(
+            store.claim_run_checkpoint(&claimed_run.run_id),
+            Err(StorageError::Conflict)
+        ));
+
+        let interrupted_session = store
+            .create_session("wsp_0123456789abcdef", "No checkpoint", None)
+            .unwrap();
+        let interrupted_run = store.create_run(&interrupted_session.session_id).unwrap();
+
+        assert_eq!(store.recover_interrupted_runs().unwrap(), 3);
+        assert_eq!(
+            store.get_run(&ready_run.run_id).unwrap().status,
+            "waiting_approval"
+        );
+        assert_eq!(
+            store.get_session(&ready_session.session_id).unwrap().status,
+            "waiting_approval"
+        );
+        assert!(store.load_run_checkpoint(&ready_run.run_id).is_ok());
+        assert_eq!(store.get_run(&claimed_run.run_id).unwrap().status, "failed");
+        assert_eq!(
+            store
+                .get_session(&claimed_session.session_id)
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert!(matches!(
+            store.load_run_checkpoint(&claimed_run.run_id),
+            Err(StorageError::NotFound)
+        ));
+        assert_eq!(
+            store.get_run(&interrupted_run.run_id).unwrap().status,
+            "failed"
+        );
+        assert_eq!(
+            store
+                .get_session(&interrupted_session.session_id)
+                .unwrap()
+                .status,
+            "failed"
+        );
     }
 
     #[test]

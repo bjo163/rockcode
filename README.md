@@ -4,7 +4,7 @@
 
 RockCode is being designed as one reusable agent engine powering Windows Desktop, Web, CLI, and local/remote execution. It combines multi-agent orchestration, extensible tools and plugins, coding workflows, workspace isolation, and remote workers behind shared contracts.
 
-> **Project status:** M1.1–M1.6 backend foundations are merged to main, including provider/runtime integration and bounded read-only workspace execution through authenticated local agentd. M1.7 adds the transactional SQLite session, event replay and approval persistence adapter, currently under CI review. Agent resume after restart, workspace writes, terminal execution, OS sandbox enforcement and Desktop/Web applications remain unimplemented. Specifications describe proposed capabilities, not shipped features.
+> **Project status:** M1.1–M1.6 backend foundations are merged to main. M1.7 adds the transactional SQLite storage adapter for sessions, events and approvals; Ubuntu CI is green and the Windows gate is in its final checks. M1.8 adds durable session APIs, checkpointed approval resume and restart reconciliation, currently under CI review on a stacked branch. Workspace mutation, terminal execution, OS sandbox enforcement and Desktop/Web applications remain unimplemented.
 
 ## Product surfaces
 
@@ -71,6 +71,25 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:43170/v1/agent/execute' -H
 
 This experimental vertical slice exposes only `workspace.read_file` and `workspace.list_files`. It is synchronous and bounded to eight model turns and five minutes. It is not yet a durable session API or streaming UI; writes, shell, Git mutations and remote bind remain disabled.
 
+## Durable local sessions (experimental)
+
+The local daemon now stores sessions and event history in SQLite. By default, it uses the user's application-data directory on Windows or ~/.rockcode/rockcode.sqlite3 on Unix-like systems. Set ROCKCODE_DATABASE_PATH to select another database file.
+
+Example requests after starting agentd:
+
+~~~powershell
+$headers = @{ Authorization = "Bearer $env:ROCKCODE_API_TOKEN" }
+$session = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:43170/v1/sessions' -Headers $headers -ContentType 'application/json' -Body (@{ title = 'Inspect repository' } | ConvertTo-Json)
+$sessionId = $session.session_id
+$body = @{ prompt = 'Summarize the architecture and identify the main entry points.' } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:43170/v1/sessions/$sessionId/turns" -Headers $headers -ContentType 'application/json' -Body $body
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:43170/v1/sessions/$sessionId/snapshot?after_seq=0" -Headers $headers
+~~~
+
+Pending approvals are exposed by the session approvals endpoint. Submit a decision to POST /v1/approvals/{approval_id}/decision; the daemon persists the decision and resumes a checkpointed run when the whole approval batch is resolved. POST /v1/sessions/{session_id}/resume resumes a recoverable checkpoint explicitly.
+
+This milestone still exposes only read-only workspace tools. Database files are local plaintext protected by filesystem permissions, not encrypted at rest. REST event replay is implemented; WebSocket streaming, remote PostgreSQL, workspace writes, shell execution, and OS sandboxing are not included.
+
 ## Initial technology direction
 
 | Area | Proposed baseline |
@@ -119,8 +138,8 @@ Upstream features, release status, licensing, and security posture must be reval
 - [x] Bounded runtime orchestration with JSON Schema validation and approval-safe tool batches merged to main
 - [x] Safe read-only workspace file/list tools merged to main (PR #5)
 - [x] Authenticated `agentd` endpoint wired to provider, runtime, read-only tools and explicit policy merged to main
-- [x] Transactional SQLite session/run/event/approval persistence adapter added (CI review pending)
-- [ ] Restore/resume paused runtime execution from persisted approval decisions
+- [x] Transactional SQLite session/run/event/approval persistence adapter implemented (PR #7 CI review)
+- [x] Durable transcript/checkpoint persistence, approval resolution and restart recovery wired into local agentd (M1.8 CI review)
 - [ ] Workspace write/patch tools and terminal execution behind approval and OS sandbox
 - [ ] SQLite sessions, event replay and storage
 - [ ] Windows sandbox and isolated execution workers

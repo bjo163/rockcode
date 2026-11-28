@@ -17,10 +17,12 @@ rockcode-tools = { path = "../../crates/rockcode-tools" }
 rockcode-policy = { path = "../../crates/rockcode-policy" }
 rockcode-kernel = { path = "../../crates/rockcode-kernel" }
 rockcode-protocol = { path = "../../crates/rockcode-protocol" }
+rockcode-storage = { path = "../../crates/rockcode-storage" }
 axum = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 uuid = { workspace = true }
 async-trait = { workspace = true }
