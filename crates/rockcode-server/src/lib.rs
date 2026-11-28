@@ -172,4 +172,37 @@ mod tests {
         assert!(!constant_time_eq(b"same-length", b"same-leng th"));
         assert!(!constant_time_eq(b"short", b"longer"));
     }
+
+    #[tokio::test]
+    async fn protect_router_authenticates_routes_added_by_the_agent_host() {
+        use axum::{body::Body, http::Request, routing::get};
+        use tower::ServiceExt;
+
+        let private_routes = Router::new().route("/v1/private", get(|| async { "ok" }));
+        let app = protect_router(private_routes, TEST_TOKEN);
+
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/private")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let allowed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/private")
+                    .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+    }
 }
