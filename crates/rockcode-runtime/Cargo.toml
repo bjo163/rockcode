@@ -7,7 +7,6 @@ authors.workspace = true
 
 [dependencies]
 rockcode-kernel = { path = "../rockcode-kernel" }
-rockcode-domain = { path = "../rockcode-domain" }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
