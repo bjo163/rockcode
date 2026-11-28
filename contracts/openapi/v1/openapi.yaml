@@ -297,61 +297,43 @@ paths:
   /sessions:
     get:
       operationId: listSessions
-      summary: List sessions
+      summary: List local sessions
       tags: [Sessions]
       parameters:
-        - in: query
-          name: workspace_id
-          schema: { type: string }
-        - in: query
-          name: status
-          schema:
-            type: string
-            enum: [created, idle, running, waiting_approval, waiting_input, waiting_child, queued, disconnected, recovering, completed, failed, cancelled, archived]
-        - in: query
-          name: cursor
-          schema: { type: string }
         - in: query
           name: limit
           schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
       responses:
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
         '200':
-          description: Authorized session summaries.
+          description: Local session summaries, newest activity first.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SessionList'
+                type: array
+                items:
+                  $ref: '../../json-schema/v1/session.schema.json'
         default:
           $ref: '#/components/responses/Error'
     post:
       operationId: createSession
-      summary: Create a session
+      summary: Create a local session in the daemon-configured workspace
+      description: The client cannot choose an arbitrary workspace path or workspace ID in local mode.
       tags: [Sessions]
-      parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CreateSession'
+              $ref: '#/components/schemas/CreateLocalSession'
       responses:
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '409':
-          $ref: '#/components/responses/ConflictState'
         '201':
-          description: Session created.
+          description: Session created in the configured local workspace.
           content:
             application/json:
               schema:
@@ -363,21 +345,19 @@ paths:
       - $ref: '#/components/parameters/SessionId'
     get:
       operationId: getSession
-      summary: Get a session
+      summary: Get a session and its message transcript
       tags: [Sessions]
       responses:
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '200':
-          description: Current durable session state.
+          description: Session aggregate and persisted message transcript.
           content:
             application/json:
               schema:
-                $ref: '../../json-schema/v1/session.schema.json'
+                $ref: '#/components/schemas/SessionView'
         default:
           $ref: '#/components/responses/Error'
   /sessions/{session_id}/turns:
@@ -385,31 +365,34 @@ paths:
       - $ref: '#/components/parameters/SessionId'
     post:
       operationId: submitTurn
-      summary: Submit a user turn
+      summary: Submit a bounded local agent turn
+      description: The call is synchronous and can take up to five minutes. A waiting approval returns with its persisted approval records.
       tags: [Sessions]
-      parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/SubmitTurn'
+              $ref: '#/components/schemas/AgentTurnRequest'
       responses:
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          $ref: '#/components/responses/SessionNotActive'
-        '202':
-          description: Run accepted and queued/started.
+          $ref: '#/components/responses/ConflictState'
+        '200':
+          description: Completed, failed, cancelled, or approval-waiting turn result.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/RunReceipt'
+                $ref: '#/components/schemas/SessionTurnResponse'
+        '502':
+          $ref: '#/components/responses/UpstreamError'
+        '504':
+          $ref: '#/components/responses/DeadlineExceeded'
         default:
           $ref: '#/components/responses/Error'
   /sessions/{session_id}/cancel:
@@ -482,30 +465,26 @@ paths:
       - $ref: '#/components/parameters/SessionId'
     post:
       operationId: resumeSession
-      summary: Resume a recoverable session
+      summary: Resume a checkpointed local run
+      description: Resumes only a persisted checkpoint after all required approval decisions have been stored. A pending approval leaves the run waiting.
       tags: [Sessions]
-      parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              properties:
-                run_id: { type: string }
       responses:
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/ConflictState'
-        '202':
-          description: Recoverable run resume requested.
+        '200':
+          description: Resumed turn result or current pending approvals.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionTurnResponse'
+        '502':
+          $ref: '#/components/responses/UpstreamError'
+        '504':
+          $ref: '#/components/responses/DeadlineExceeded'
         default:
           $ref: '#/components/responses/Error'
   /sessions/{session_id}/snapshot:
@@ -513,21 +492,22 @@ paths:
       - $ref: '#/components/parameters/SessionId'
     get:
       operationId: getSessionSnapshot
-      summary: Get a session snapshot
+      summary: Get a session snapshot with message context and durable event cursor
       tags: [Sessions]
       parameters:
         - in: query
           name: after_seq
-          schema: { type: integer, minimum: 0 }
+          schema: { type: integer, minimum: 0, default: 0 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 500 }
       responses:
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '200':
-          description: Snapshot through a durable session event cursor.
+          description: Session snapshot through its current durable event sequence.
           content:
             application/json:
               schema:
@@ -538,26 +518,52 @@ paths:
     parameters:
       - $ref: '#/components/parameters/SessionId'
     get:
-      operationId: connectSessionEvents
-      summary: Connect to session events
+      operationId: replaySessionEvents
+      summary: Replay durable session events after a cursor
+      description: This local implementation uses bounded REST polling. Bidirectional WebSocket streaming remains a future transport over the same event envelopes.
       tags: [Sessions]
-      description: WebSocket upgrade endpoint. See contracts/asyncapi/v1/session-events.yaml.
-      x-websocket:
-        asyncapi: ../../asyncapi/v1/session-events.yaml
-        channel: /v1/sessions/{session_id}/events
-        cursor_query_parameter: cursor
       parameters:
         - in: query
-          name: cursor
+          name: after_seq
           required: false
-          schema: { type: integer, minimum: 0 }
+          schema: { type: integer, minimum: 0, default: 0 }
+        - in: query
+          name: limit
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
       responses:
-        '101':
-          description: WebSocket protocol upgraded; server sends event/control frames and accepts ack/approval/question replies.
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '200':
+          description: Ordered durable events after the supplied exclusive cursor.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionEventList'
+        default:
+          $ref: '#/components/responses/Error'
+  /sessions/{session_id}/approvals:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    get:
+      operationId: listPendingSessionApprovals
+      summary: List pending approvals for a session
+      tags: [Approvals]
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '200':
+          description: Pending approval requests associated with the session.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/StoredApproval'
         default:
           $ref: '#/components/responses/Error'
   /sessions/{session_id}/tasks:
@@ -624,10 +630,8 @@ paths:
         schema: { type: string, pattern: '^apr_[A-Za-z0-9_-]{16,96}$' }
     post:
       operationId: decideApproval
-      summary: Submit an approval decision
+      summary: Store a human approval decision and resume the waiting run
       tags: [Approvals]
-      parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
@@ -642,25 +646,24 @@ paths:
                   enum: [approve_once, approve_for_session, deny]
                 justification: { type: string, maxLength: 2000 }
       responses:
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          $ref: '#/components/responses/AlreadyDecided'
+          $ref: '#/components/responses/ConflictState'
         '200':
-          description: Approval decision persisted.
+          description: Decision recorded. The run is resumed if no other approval remains.
           content:
             application/json:
               schema:
-                type: object
-                required: [approval_id, status, decided_at]
-                properties:
-                  approval_id: { type: string }
-                  status: { type: string, enum: [approved, denied, expired, revoked, cancelled] }
-                  decided_at: { type: string, format: date-time }
+                $ref: '#/components/schemas/SessionTurnResponse'
+        '502':
+          $ref: '#/components/responses/UpstreamError'
+        '504':
+          $ref: '#/components/responses/DeadlineExceeded'
         default:
           $ref: '#/components/responses/Error'
   /questions/{question_id}/answer:
@@ -937,6 +940,7 @@ components:
         - forbidden
         - capability_denied
         - not_found
+        - internal_error
         - state_conflict
         - session_not_active
         - already_decided
@@ -1050,6 +1054,103 @@ components:
           type: array
           items: { $ref: '#/components/schemas/Workspace' }
         next_cursor: { type: string }
+    CreateLocalSession:
+      type: object
+      additionalProperties: false
+      properties:
+        title: { type: string, minLength: 1, maxLength: 240 }
+    SessionView:
+      type: object
+      required: [session, messages]
+      additionalProperties: false
+      properties:
+        session:
+          $ref: '../../json-schema/v1/session.schema.json'
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChatMessage'
+    ChatMessage:
+      type: object
+      required: [role, content]
+      additionalProperties: false
+      properties:
+        role: { type: string, enum: [system, user, assistant, tool] }
+        content: { type: string }
+        name: { type: string }
+        name: { type: [string, "null"] }
+        tool_call_id: { type: [string, "null"] }
+        tool_calls:
+          type: array
+          items:
+            type: object
+            required: [id, name, arguments]
+            properties:
+              id: { type: string }
+              name: { type: string }
+              arguments: { type: string }
+    AgentTurnRequest:
+      type: object
+      required: [prompt]
+      additionalProperties: false
+      properties:
+        prompt: { type: string, minLength: 1, maxLength: 20000 }
+    SessionTurnResponse:
+      type: object
+      required: [session_id, run_id, status, final_text, executed_tools, approvals]
+      additionalProperties: false
+      properties:
+        session_id: { type: string }
+        run_id: { type: string }
+        status: { type: string, enum: [succeeded, failed, cancelled, waiting_approval] }
+        final_text: { type: string }
+        executed_tools: { type: integer, minimum: 0 }
+        approvals:
+          type: array
+          items:
+            $ref: '#/components/schemas/StoredApproval'
+    StoredApproval:
+      type: object
+      required: [approval_id, session_id, run_id, tool_call_id, status, request, requested_at]
+      additionalProperties: false
+      properties:
+        approval_id: { type: string }
+        session_id: { type: string }
+        run_id: { type: string }
+        tool_call_id: { type: string }
+        status: { type: string, enum: [pending, approved, denied, expired, revoked, cancelled] }
+        request: { type: object }
+        decision: { type: [string, "null"], enum: [approve_once, approve_for_session, deny, null] }
+        actor_id: { type: [string, "null"] }
+        justification: { type: [string, "null"] }
+        requested_at: { type: string, format: date-time }
+        decided_at: { type: [string, "null"], format: date-time }
+        expires_at: { type: [string, "null"], format: date-time }
+    SessionEventList:
+      type: object
+      required: [items, next_after_seq]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/StoredSessionEvent'
+        next_after_seq: { type: integer, minimum: 0 }
+    StoredSessionEvent:
+      type: object
+      required: [event_id, aggregate_type, aggregate_id, seq, schema_version, event_type, occurred_at, correlation_id, causation_id, payload]
+      additionalProperties: false
+      properties:
+        event_id: { type: string }
+        aggregate_type: { type: string, const: session }
+        aggregate_id: { type: string }
+        seq: { type: integer, minimum: 1 }
+        schema_version: { type: integer, minimum: 1 }
+        event_type: { type: string }
+        occurred_at: { type: string, format: date-time }
+        correlation_id: { type: string }
+        causation_id: { type: [string, "null"] }
+        payload: { type: object }
     CreateSession:
       type: object
       required: [workspace_id]
@@ -1125,16 +1226,20 @@ components:
         accepted_at: { type: string, format: date-time }
     SessionSnapshot:
       type: object
-      required: [session, snapshot_seq, events]
+      required: [session, snapshot_seq, messages, events]
       additionalProperties: false
       properties:
         session:
           $ref: '../../json-schema/v1/session.schema.json'
         snapshot_seq: { type: integer, minimum: 0 }
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChatMessage'
         events:
           type: array
           items:
-            $ref: '../../json-schema/v1/event-envelope.schema.json'
+            $ref: '#/components/schemas/StoredSessionEvent'
     ExecutorSummary:
       type: object
       required: [executor_id, kind, status, capabilities]
