@@ -1,10 +1,4 @@
-use std::{
-    env,
-    net::SocketAddr,
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use axum::{
@@ -13,9 +7,7 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use rockcode_kernel::{
-    CancellationToken, ChatMessage, EventSink, KernelError, RunStatus,
-};
+use rockcode_kernel::{CancellationToken, ChatMessage, EventSink, KernelError, RunStatus};
 use rockcode_policy::ReadOnlyWorkspacePolicy;
 use rockcode_protocol::{ErrorBody, ErrorResp};
 use rockcode_providers::OpenAiCompatibleGateway;
@@ -60,11 +52,7 @@ impl EventSink for TracingEventSink {
     }
 }
 
-fn api_error(
-    status: StatusCode,
-    code: &str,
-    message: &str,
-) -> (StatusCode, Json<ErrorResp>) {
+fn api_error(status: StatusCode, code: &str, message: &str) -> (StatusCode, Json<ErrorResp>) {
     (
         status,
         Json(ErrorResp {
@@ -215,8 +203,14 @@ mod tests {
 
     #[test]
     fn validates_prompt_boundaries() {
-        assert_eq!(validate_prompt("  summarize this repository  ").unwrap(), "summarize this repository");
-        assert_eq!(validate_prompt(" \n\t ").unwrap_err(), "Prompt must not be empty.");
+        assert_eq!(
+            validate_prompt("  summarize this repository  ").unwrap(),
+            "summarize this repository"
+        );
+        assert_eq!(
+            validate_prompt(" \n\t ").unwrap_err(),
+            "Prompt must not be empty."
+        );
         assert_eq!(
             validate_prompt(&"x".repeat(MAX_PROMPT_CHARS + 1)).unwrap_err(),
             "Prompt exceeds the 20000 character limit."
