@@ -99,7 +99,7 @@ paths:
               $ref: '#/components/schemas/AgentExecuteRequest'
       responses:
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/InvalidRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '200':
@@ -109,9 +109,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/AgentExecuteResponse'
         '502':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/UpstreamError'
         '504':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/DeadlineExceeded'
         default:
           $ref: '#/components/responses/Error'
   /models:
@@ -760,6 +760,42 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+    InvalidRequest:
+      description: The request body or prompt is invalid.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: invalid_request
+              message: The request is invalid.
+              retryable: false
+              request_id: req_example_000000000000
+    UpstreamError:
+      description: The configured model provider or agent runtime failed.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: upstream_error
+              message: Agent execution failed.
+              retryable: true
+              request_id: req_example_000000000000
+    DeadlineExceeded:
+      description: The synchronous agent request exceeded its time limit.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: deadline_exceeded
+              message: Agent execution exceeded its time limit.
+              retryable: true
+              request_id: req_example_000000000000
     Unauthorized:
       description: Missing or invalid credentials.
       content:
@@ -895,6 +931,9 @@ components:
         4xx operations, so a new code cannot appear without entering this enum.
       enum:
         - unauthenticated
+        - invalid_request
+        - upstream_error
+        - deadline_exceeded
         - forbidden
         - capability_denied
         - not_found
