@@ -761,7 +761,17 @@ async fn process_session_run(
     run: rockcode_kernel::AgentRun,
 ) -> Result<SessionTurnResponse, (StatusCode, Json<ErrorResp>)> {
     if run.status == RunStatus::WaitingApproval {
-        let approvals = persist_waiting_result(state, session_id, run_id, &run).await?;
+        let approvals = match persist_waiting_result(state, session_id, run_id, &run).await {
+            Ok(approvals) => approvals,
+            Err(error) => {
+                let id = run_id.to_string();
+                let _ = storage_task(state.store.clone(), move |store| {
+                    store.finish_run(&id, "failed")
+                })
+                .await;
+                return Err(error);
+            }
+        };
         return Ok(SessionTurnResponse {
             session_id: session_id.to_string(),
             run_id: run_id.to_string(),
@@ -822,6 +832,19 @@ async fn resume_persisted_run(
     })
     .await?;
     let resolutions = approval_resolutions(&continuation, &approvals)?;
+
+    let id = run_id.to_string();
+    let checkpoint = storage_task(state.store.clone(), move |store| {
+        store.claim_run_checkpoint(&id)
+    })
+    .await?;
+    let continuation: AgentContinuation = serde_json::from_value(checkpoint).map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "The claimed agent continuation is invalid.",
+        )
+    })?;
 
     let runtime = state.runtime_for_session(session_id);
     let cancellation = CancellationToken::new();
